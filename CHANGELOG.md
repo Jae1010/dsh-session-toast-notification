@@ -2,9 +2,14 @@
 
 对外版本从 **1.0.0** 开始，之后按语义化版本递增：修问题升修订号（1.0.1），加功能升次版本号（1.1.0）。
 
+## 1.0.1 — 已命名会话不再显示「未命名会话」
+
+- **修问题**：长会话或重新打开的会话，完成通知会回落成「未命名会话」。原因是 `sessionTitle.get()` 只在内存快照窗口里找 `session/title` 事件，长会话早期的那条标题已经不在窗口里。现在插件自己在 `session/event` 上记住每条 `session/title`，并额外用持久化的 `title` 投影兜底（`ctx.sessionProjections.snapshot(session, ['title'])`）。
+- 测试补两个场景：标题来自日志事件、标题来自投影快照。
+
 ## 1.0.0 — 首个公开发布
 
-DSP 会话事件弹窗提醒，Windows 用 WinRT Toast，macOS 走页面通知 + osascript 兜底（beta）。
+DSH 会话事件弹窗提醒，Windows 用 WinRT Toast，macOS 走页面通知 + osascript 兜底（beta）。
 
 **通知**
 - 一轮结束、中途提问、等待授权三种时机各弹一条系统通知，正文带会话标题、耗时、工作目录与本轮结尾摘要。

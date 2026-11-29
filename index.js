@@ -385,6 +385,8 @@ export function apply(ctx, config) {
   const turns = new Map()
   /** First user prompt per session id, used when no title was generated yet. */
   const prompts = new Map()
+  /** Latest `session/title` text per session id, straight off the live log. */
+  const titles = new Map()
   /** Latest goal phase per session id, filled by `session/event`. */
   const goals = new Map()
   /** Approvals this plugin holds while the toast waits for a button press. */
@@ -414,6 +416,15 @@ export function apply(ctx, config) {
     if (sessionAllows.size > STATE_LIMIT) {
       const oldest = sessionAllows.keys().next()
       if (!oldest.done) sessionAllows.delete(oldest.value)
+    }
+  }
+
+  function rememberTitle(sessionId, title) {
+    if (!sessionId) return
+    titles.set(sessionId, title)
+    if (titles.size > STATE_LIMIT) {
+      const oldest = titles.keys().next()
+      if (!oldest.done) titles.delete(oldest.value)
     }
   }
 
@@ -644,6 +655,15 @@ export function apply(ctx, config) {
             : undefined
           notifyApproval(session, data.toolName, data.reason, extra)
         }
+        return
+      }
+      if (event.type === 'session/title') {
+        // `sessionTitle.get()` folds the in-memory snapshot only, and a long
+        // session keeps its title event far outside that window, so the title
+        // is remembered straight off the live log instead.
+        const title = clean(String(event.data?.title || ''))
+        if (title) rememberTitle(id, title)
+        else titles.delete(id)
         return
       }
       if (event.type === 'goal/change') {
@@ -1065,7 +1085,7 @@ export function apply(ctx, config) {
 
   function titleOf(session, agent) {
     const sessionId = String(session?.id || '')
-    return readTitle(ctx, session, agent)
+    return readTitle(ctx, session, agent, titles.get(sessionId))
       || truncate(prompts.get(sessionId) || '', 40)
       || strings.untitled
   }
@@ -1503,13 +1523,23 @@ function resolveLanguage(language) {
   }
 }
 
-function readTitle(ctx, session, agent) {
+function readTitle(ctx, session, agent, tracked) {
+  if (typeof tracked === 'string' && tracked) return tracked
   try {
     const snapshot = ctx.sessionTitle?.get?.(session)
     const title = typeof snapshot?.title === 'string' ? snapshot.title.trim() : ''
     if (title) return title
   } catch {
     // A missing title service must not cost the notification.
+  }
+  try {
+    // `sessionTitle.get()` only folds the in-memory window; the persisted
+    // projection still holds the last title of a session that was reopened.
+    const values = ctx.sessionProjections?.snapshot?.(session, ['title'])?.values
+    const projected = values && typeof values.title === 'string' ? values.title.trim() : ''
+    if (projected) return projected
+  } catch {
+    // Projection reads are best effort.
   }
   const name = agent?.name
   return typeof name === 'string' ? name.trim() : ''
