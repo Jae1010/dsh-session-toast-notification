@@ -6,6 +6,7 @@
 
 - **修问题**：长会话或重新打开的会话，完成通知会回落成「未命名会话」。原因是 `sessionTitle.get()` 只在内存快照窗口里找 `session/title` 事件，长会话早期的那条标题已经不在窗口里。现在插件自己在 `session/event` 上记住每条 `session/title`，并额外用持久化的 `title` 投影兜底（`ctx.sessionProjections.snapshot(session, ['title'])`）。
 - 测试补两个场景：标题来自日志事件、标题来自投影快照。
+- 设置接口的回包带上 `version`，这样能分辨「跑在进程里的是哪一版」。
 
 ## 1.0.0 — 首个公开发布
 

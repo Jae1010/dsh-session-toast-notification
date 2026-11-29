@@ -24,6 +24,18 @@ const JUMP_SCRIPT = join(HERE, 'jump.ps1')
 // window before it manages to hide itself. wscript is a GUI process, so it can
 // start PowerShell hidden and the click stays silent.
 const LAUNCH_SCRIPT = join(HERE, 'launch.vbs')
+/**
+ * The version this process actually loaded. It is echoed by the settings route
+ * so a running install can be told apart from the checkout on disk.
+ */
+const PACKAGE_VERSION = (() => {
+  try {
+    const manifest = JSON.parse(readFileSync(join(HERE, 'package.json'), 'utf8'))
+    return typeof manifest.version === 'string' ? manifest.version : '0.0.0'
+  } catch {
+    return '0.0.0'
+  }
+})()
 
 /** Custom protocol the toast activates; its handler records the target session. */
 const PROTOCOL = 'dsh-session-toast'
@@ -1348,10 +1360,10 @@ function createClickHandler(bridge) {
         if (req.method === 'POST') {
           const body = parseJson(await readBody(req, 4_000))
           const changed = await panel.update(body)
-          sendJson(res, 200, { ok: changed, values: panel.snapshot(), sounds: panel.sounds() })
+          sendJson(res, 200, { ok: changed, version: PACKAGE_VERSION, values: panel.snapshot(), sounds: panel.sounds() })
           return
         }
-        sendJson(res, 200, { ok: true, values: panel.snapshot(), sounds: panel.sounds() })
+        sendJson(res, 200, { ok: true, version: PACKAGE_VERSION, values: panel.snapshot(), sounds: panel.sounds() })
         return
       }
 
