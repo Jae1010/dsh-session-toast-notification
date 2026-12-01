@@ -107,6 +107,10 @@ check('PowerShell scripts are ASCII only', () => {
   }
   const launcher = readText('launch.vbs')
   need(launcher.includes('WScript.Arguments'), 'launch.vbs does not read its argument')
+  need(launcher.includes('dsh-session-toast-pending'), 'launch.vbs must write the click hand-off file itself')
+  // The whole point of the handler: a PowerShell cold start is ~860 ms, which is
+  // most of the delay between clicking a notification and landing in the session.
+  need(!/powershell\.exe/i.test(launcher), 'launch.vbs must not start PowerShell on the click path')
   return 'toast.ps1, jump.ps1, launch.vbs'
 })
 

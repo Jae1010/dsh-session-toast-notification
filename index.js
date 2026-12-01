@@ -49,6 +49,14 @@ const ROUTE = '/dsh-session-toast-v2'
 const LEGACY_ROUTE = '/dsh-session-toast'
 const PENDING_FILE = join(tmpdir(), 'dsh-session-toast-pending.txt')
 /**
+ * A click used to wait for the page's next poll (up to 1.5 s on top of the
+ * handler's own start-up). `GET …/pending?wait=<ms>` holds the request open
+ * instead and answers the moment the file shows up, so the page switches
+ * conversation within about one poll interval of the click landing.
+ */
+const PENDING_WAIT_MAX_MS = 25_000
+const PENDING_WAIT_POLL_MS = 120
+/**
  * Process-wide slot holding the newest click handler. The web server refuses a
  * second handler on the same path, so every generation after the first one
  * would otherwise keep answering with its own (older) code.
@@ -1439,8 +1447,14 @@ function createClickHandler(bridge) {
         return
       }
 
-      const pending = await takePending()
-      report(`pending read session=${pending.sessionId || 'none'} action=${pending.action || '-'} site=${req.headers?.['sec-fetch-site'] || '-'} origin=${req.headers?.origin || '-'}`)
+      const wait = Math.min(PENDING_WAIT_MAX_MS, Math.max(0, Number(new URL(url, 'http://127.0.0.1').searchParams.get('wait')) || 0))
+      const pending = await waitForPending(wait, res)
+      const empty = !pending.sessionId && !pending.action && !pending.call
+      // A held request that found nothing is the normal case; logging it every
+      // few seconds would bury the clicks that did land.
+      if (!empty || !wait) {
+        report(`pending read session=${pending.sessionId || 'none'} action=${pending.action || '-'} site=${req.headers?.['sec-fetch-site'] || '-'} origin=${req.headers?.origin || '-'}`)
+      }
       sendJson(res, 200, {
         sessionId: pending.sessionId || null,
         action: pending.action || null,
@@ -1488,29 +1502,82 @@ function readBody(req, limit = 400) {
   })
 }
 
+/**
+ * Wait up to `wait` ms for a click to land in the hand-off file. `wait: 0`
+ * answers immediately, which is what a plain `GET …/pending` has always done.
+ */
+async function waitForPending(wait, res) {
+  const immediate = await takePending()
+  if (immediate.sessionId || immediate.action || immediate.call) return immediate
+  if (!wait) return immediate
+  const deadline = Date.now() + wait
+  while (Date.now() < deadline) {
+    // The page closed the request (reload, navigation): stop holding it.
+    if (res?.destroyed) return {}
+    await delay(PENDING_WAIT_POLL_MS)
+    const next = await takePending()
+    if (next.sessionId || next.action || next.call) return next
+  }
+  return {}
+}
+
+function delay(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    timer.unref?.()
+  })
+}
+
+/** Shared shape of a click, whichever handler wrote it. */
+function normalizePending(fields) {
+  const action = typeof fields.action === 'string' ? fields.action : ''
+  const index = Number(fields.index)
+  const step = Number(fields.step)
+  const clamp = (value, max) => (Number.isFinite(value) ? Math.min(max, Math.max(0, Math.trunc(value))) : 0)
+  return {
+    sessionId: typeof fields.sessionId === 'string' ? fields.sessionId.slice(0, 200) : '',
+    // Every action the toast can send: the three approval answers and the
+    // question answer the option buttons carry.
+    action: PENDING_ACTIONS.has(action) ? action : '',
+    call: typeof fields.call === 'string' ? fields.call.slice(0, 200) : '',
+    index: clamp(index, 8),
+    // Which question of a batch the click belongs to.
+    step: clamp(step, 11),
+  }
+}
+
+/**
+ * Parse a click straight from the protocol URL, e.g.
+ * `dsh-session-toast:?session=session-1` or
+ * `dsh-session-toast:?action=allow&call=call-7`.
+ */
+function parseClickUrl(text) {
+  try {
+    const query = new URL(text).searchParams
+    return normalizePending({
+      sessionId: query.get('session') || '',
+      action: query.get('action') || '',
+      call: query.get('call') || '',
+      index: query.get('index') || '',
+      step: query.get('step') || '',
+    })
+  } catch {
+    return {}
+  }
+}
+
 async function takePending() {
   try {
     const raw = await readFile(PENDING_FILE, 'utf8')
     await rm(PENDING_FILE, { force: true })
     const text = raw.trim()
     if (!text) return {}
+    // launch.vbs writes the raw protocol URL; parsing it here keeps the
+    // handler's work to a single file write.
+    if (text.toLowerCase().startsWith(`${PROTOCOL}:`)) return parseClickUrl(text)
     if (text.startsWith('{')) {
       const parsed = parseJson(text)
-      if (parsed && typeof parsed === 'object') {
-        const action = typeof parsed.action === 'string' ? parsed.action : ''
-        const index = Number(parsed.index)
-        const step = Number(parsed.step)
-        return {
-          sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId.slice(0, 200) : '',
-          // Every action the toast can send: the three approval answers and the
-          // question answer the option buttons carry.
-          action: PENDING_ACTIONS.has(action) ? action : '',
-          call: typeof parsed.call === 'string' ? parsed.call.slice(0, 200) : '',
-          index: Number.isFinite(index) ? Math.min(8, Math.max(0, Math.trunc(index))) : 0,
-          // Which question of a batch the click belongs to.
-          step: Number.isFinite(step) ? Math.min(11, Math.max(0, Math.trunc(step))) : 0,
-        }
-      }
+      if (parsed && typeof parsed === 'object') return normalizePending(parsed)
     }
     // Older jump scripts wrote the bare session id.
     return { sessionId: text.slice(0, 200) }
