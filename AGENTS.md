@@ -9,8 +9,9 @@
 两半结构，缺一不可：
 
 - `index.js` —— **宿主半**。监听 `agent/status` 和 `session/event`，组装文案，用 PowerShell 5.1 + WinRT 弹通知；同时起 `/dsh-session-toast-v2/*` 路由给页面半用。
-- `client.js` —— **页面半**（浏览器里跑）。轮询 `/pending` 执行点击回传的动作（跳会话、答题、审批）、上报 presence（当前在看哪个会话）、渲染设置面板。
-- `toast.ps1` / `jump.ps1` / `launch.vbs` —— Windows 侧的三段：弹通知、把协议参数落成文件、无黑窗启动。
+- `client.js` —— **页面半**（浏览器里跑）。长轮询 `/pending` 执行点击回传的动作（跳会话、答题、审批）、上报 presence（当前在看哪个会话）、渲染设置面板。
+- `toast.ps1` / `launch.vbs` —— Windows 侧的两段：弹通知、把协议参数落成文件（`jump.ps1` 是 1.0.1 及以前的点击处理器，保留兼容，新链路不再走它）。
+- 点击链路要快：`launch.vbs` 只写文件 + 拉起 `dsh://open`，不要在里面再起 PowerShell（冷启动约 860 毫秒，是这个交互唯一的性能门槛）；页面侧用 `GET /pending?wait=<ms>` 长轮询，宿主每 120 毫秒查一次文件，别改回定时轮询。
 
 宿主半改了要重新启用插件才生效；页面半是浏览器直接从磁盘读的，**刷新页面**就生效。
 

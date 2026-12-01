@@ -22,6 +22,12 @@ window.__ModuleLoader__.load({
     // served by the module generation that was loaded before an upgrade.
     var BASES = ['/dsh-session-toast-v2', '/dsh-session-toast']
     var INTERVAL_MS = 1500
+    // The click hand-off is a long poll: the host answers the moment the toast
+    // handler drops the file, so a click opens its conversation without waiting
+    // for the next interval. Older hosts answer at once, which the tick loop
+    // treats as a reason to back off rather than spin.
+    var PENDING_WAIT_MS = 20000
+    var PENDING_RETRY_MS = 800
     // Turning a quiet window on writes this window, so the switch alone is
     // enough; the pickers only ever refine it.
     var QUIET_DEFAULT_FROM = '22:00'
@@ -328,7 +334,7 @@ window.__ModuleLoader__.load({
       var timer
 
       async function poll(base) {
-        const response = await fetch(base + '/pending', {
+        const response = await fetch(base + '/pending?wait=' + PENDING_WAIT_MS, {
           method: 'GET',
           headers: { accept: 'application/json' },
           cache: 'no-store',
@@ -415,16 +421,21 @@ window.__ModuleLoader__.load({
       }
 
       async function tick() {
+        var started = Date.now()
+        var handled = false
         try {
           const hit = await takePending()
           if (hit && hit.action === 'answer' && hit.call && !stopped) {
+            handled = true
             const outcome = await answerFromToast(ctx, hit.base, hit.call, hit.index, hit.step)
             const report = { call: hit.call, action: 'answer', ok: outcome.ok }
             if (!outcome.ok && outcome.error) report.error = outcome.error
             ack(hit.base, report)
           } else if (hit && hit.action && hit.call && !stopped) {
+            handled = true
             await decide(hit.base, hit.call, hit.action)
           } else if (hit && hit.sessionId && !stopped) {
+            handled = true
             try {
               await ctx.uiWorkspace.openSession(hit.sessionId)
               ack(hit.base, { sessionId: hit.sessionId, ok: true })
@@ -436,7 +447,12 @@ window.__ModuleLoader__.load({
         } catch {
           // The host may be restarting; the next tick retries.
         }
-        if (!stopped) timer = setTimeout(tick, INTERVAL_MS)
+        if (stopped) return
+        // A served long poll comes back at its deadline, so waiting again is
+        // free. A fast empty answer means an older host (or one that is
+        // restarting), which must not turn into a spin.
+        var elapsed = Date.now() - started
+        timer = setTimeout(tick, handled || elapsed > PENDING_RETRY_MS ? 0 : PENDING_RETRY_MS)
       }
 
       ctx.effect(() => () => {
