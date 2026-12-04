@@ -2,6 +2,8 @@
 
 给接手这个仓库的人（或 Agent）的约定。读一遍能省一小时。
 
+**改这个仓库必须按固定的开发流程走**：`dsh-notification-plugin-dev` skill（`D:\dsh\home\skills\dsh-notification-plugin-dev\SKILL.md`）。它把「改代码 → 检查 → 四个 harness → 真机验证 → 升版本 → 提交 → sync-git → 推送 → 重新启用」固化成了步骤，并记着当前发布卡在哪一步（npm 2FA、tag 先别推、awesome 列表还没提）。流程变了要同时改那份 SKILL.md 和本文件。
+
 ## 这是什么
 
 一个 DeepSeek Harness 插件：会话一轮结束、中途提问、等待授权时弹系统通知，并允许直接在通知上答题/审批。
@@ -32,7 +34,7 @@
 - **通知按钮不要臆造**。DSH 的 `ApprovalOutcome` 只有 `allowed-once` / `rejected` / `cancelled` / `unavailable`，应用内授权卡片也只有「允许一次 / 拒绝」两个按钮。通知上多给一个按钮，等于承诺一个卡片做不到的动作。
 - **提问/授权的通知不能等 waterfall**。页面接管时 `user-questions/request`、`approval/request` 的 waterfall 会被远程转发层短路（它返回等页面回答的 Promise、不调 `next()`），后注册的监听器永远收不到。所以通知靠 `session/event` 里的 `tool/call`、`approval/asked` 驱动，waterfall 只作兜底。
 - **去重要按 callId**，不要按 `toolName|reason`——同一个工具同一个理由会连续请求多次。
-- **设置项分三组**：通知 / 行为 / 提示音。新加的开关想清楚属于哪一组，`PANEL_KEYS`、`BOOL_KEYS`、`cordis.patch.yml` 三处都要加，`pickStore` 要按类型校验（缺失的键要跳过，否则会把 patch 里的默认值覆盖成空串）。
+- **设置项分三组**：通知 / 行为 / 提示音。新加的开关想清楚属于哪一组，`PANEL_KEYS`、`BOOL_KEYS`（或 `VOLUME_KEYS` / `QUIET_KEYS` / `SOUND_KEYS`）、`cordis.patch.yml`、面板渲染、`_test/settings-harness.mjs` 的开关计数，五处都要动，`pickStore` 要按类型校验（缺失的键要跳过，否则会把 patch 里的默认值覆盖成空串）。现在是 19 键：8 开关 + 3 提示音 + `customSounds` + 3 音量 + 3 静音时段 + `toastSeconds`。
 - 会话作用域槽位（`conversation.session.header.utilities`）会自动注入 `sessionId`，这是页面半唯一能拿到「当前在看哪个会话」的办法。
 
 ## 测试
@@ -64,12 +66,14 @@ node scripts/release.mjs patch     # 或 minor / major / 1.2.3
 
 1. 在 `CHANGELOG.md` 顶部加 `## <version>` 段
 2. `npm run check`
-3. 提交
+3. 提交 → `--sync-git` → 再提交
 4. `git tag v<version> && git push --tags`
 
 推 tag 之后 `.github/workflows/release.yml` 会校验 tag 与 `package.json` 一致、跑检查、用 npm 的 trusted publishing（OIDC，不需要 token）发布。
 
 **npm 侧要先配好 trusted publisher**：repository `Jae1010/dsh-session-toast-notification`、workflow `release.yml`。没配之前 publish 步骤会在 registry 上 404，那是配置未完成，不是构建坏了。
+
+**在 npm 首发成功之前，第 4 步先别做**——推 tag 只会让 release workflow 红一次。当前卡在 npm 的 2FA，详见 `dsh-notification-plugin-dev` skill 第 4 节。
 
 ## 文档
 
