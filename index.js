@@ -8,10 +8,10 @@
 // distinguishable, and clicking one jumps straight back to that session.
 
 import { spawn } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, watch } from 'node:fs'
 import { appendFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const POWERSHELL = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
@@ -61,7 +61,10 @@ const PENDING_FILE = join(process.env.DSH_SESSION_TOAST_TMP || tmpdir(), 'dsh-se
  * conversation within about one poll interval of the click landing.
  */
 const PENDING_WAIT_MAX_MS = 25_000
+/** Only used when the directory watcher cannot be armed on this machine. */
 const PENDING_WAIT_POLL_MS = 120
+/** How long a click may take to appear after the watcher fires (antivirus, slow disk). */
+const PENDING_WATCH_GRACE_MS = 1_000
 /**
  * Process-wide slot holding the newest click handler. The web server refuses a
  * second handler on the same path, so every generation after the first one
@@ -1628,15 +1631,85 @@ async function waitForPending(wait, res) {
   const immediate = await takePending()
   if (immediate.sessionId || immediate.action || immediate.call) return immediate
   if (!wait) return immediate
+
+  // The click handler drops one file, so watching that directory beats
+  // re-statting the file: an idle wait burns no CPU instead of ~8 probes a
+  // second, and the answer arrives the moment the file lands. When the OS
+  // refuses the watch we fall back to the polling loop below.
+  const watcher = await armPendingWatcher()
   const deadline = Date.now() + wait
-  while (Date.now() < deadline) {
-    // The page closed the request (reload, navigation): stop holding it.
-    if (res?.destroyed) return {}
-    await delay(PENDING_WAIT_POLL_MS)
-    const next = await takePending()
-    if (next.sessionId || next.action || next.call) return next
+  let grace = 0
+  try {
+    while (Date.now() < deadline + grace) {
+      // The page closed the request (reload, navigation): stop holding it.
+      if (res?.destroyed) return {}
+      const left = Math.max(0, deadline - Date.now())
+      if (watcher) await watcher.once(left + grace)
+      else await delay(Math.min(PENDING_WAIT_POLL_MS, Math.max(1, left)))
+      const next = await takePending()
+      if (next.sessionId || next.action || next.call) return next
+      // A write we could not parse yet (the handler may still be flushing):
+      // keep looking for a moment, then give the wait back to the page.
+      if (watcher?.fired) {
+        if (grace > 0) return {}
+        grace = PENDING_WATCH_GRACE_MS
+      }
+    }
+    return {}
+  } finally {
+    watcher?.dispose()
   }
-  return {}
+}
+
+/**
+ * Watch the directory that holds the hand-off file, filtering on that exact
+ * name so unrelated temp writes never wake a held request. Resolves to
+ * `undefined` when the watch could not be armed.
+ */
+function armPendingWatcher() {
+  if (typeof watch !== 'function') return Promise.resolve(undefined)
+  const wanted = basename(PENDING_FILE).toLowerCase()
+  const state = {
+    fired: false,
+    waiters: [],
+    once(ms) {
+      return new Promise((resolve) => {
+        const timer = setTimeout(resolve, Math.max(1, ms))
+        timer.unref?.()
+        this.waiters.push(() => {
+          clearTimeout(timer)
+          resolve()
+        })
+      })
+    },
+    fire() {
+      if (this.fired) return
+      this.fired = true
+      const waiters = this.waiters
+      this.waiters = []
+      for (const done of waiters) done()
+    },
+    dispose() {
+      try {
+        watcher?.close()
+      } catch {
+        // Already closed.
+      }
+    },
+  }
+  let watcher
+  try {
+    watcher = watch(dirname(PENDING_FILE), { persistent: false }, (_event, filename) => {
+      if (filename && String(filename).toLowerCase() !== wanted) return
+      state.fire()
+    })
+    watcher.on?.('error', () => {
+      state.dispose()
+    })
+  } catch {
+    return Promise.resolve(undefined)
+  }
+  return Promise.resolve(state)
 }
 
 function delay(ms) {

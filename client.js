@@ -1667,30 +1667,38 @@ window.__ModuleLoader__.load({
           if (disposed) return
           if (refreshCopy()) bump(function (value) { return value + 1 })
         }
+        // Two independent signals: the locale service (fires on any change it
+        // makes) and the `lang` attribute the shell writes. Either one alone is
+        // enough, so the slow poll below is only armed when both are missing.
+        var watched = false
         var off
         try {
           if (localeRuntime && typeof localeRuntime.subscribe === 'function') {
             off = localeRuntime.subscribe(update)
+            watched = typeof off === 'function'
           }
         } catch {
-          // The observer and timer below still catch the change.
+          // Falls through to the observer.
         }
         var observer
         try {
           if (typeof MutationObserver === 'function' && document.documentElement) {
             observer = new MutationObserver(update)
             observer.observe(document.documentElement, { attributes: true, attributeFilter: ['lang'] })
+            watched = true
           }
         } catch {
-          // No observer here; the timer below still catches the change.
+          // Falls through to the poll.
         }
-        // A last-resort poll: some shells change the language without emitting
-        // anything we can observe. Guarded because tests run in a bare sandbox.
+        // Last resort for a shell that changes language silently; guarded
+        // because tests run in a bare sandbox.
         var timer = null
-        try {
-          timer = setInterval(update, 1500)
-        } catch {
-          timer = null
+        if (!watched) {
+          try {
+            timer = setInterval(update, 1500)
+          } catch {
+            timer = null
+          }
         }
         try {
           window.addEventListener('languagechange', update)

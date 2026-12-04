@@ -236,7 +236,7 @@ macOS 上用的是另一条链路，因为普通进程没法像 Windows 那样�
 - 一个插件包两半：Host 半（`index.js`）负责事件、文案和弹窗；浏览器半（`client.js`）负责“点通知之后把页面切到那个会话”
 - 弹窗走 Windows PowerShell 5.1 + WinRT（PowerShell 7 加载不到通知类型），脚本 `toast.ps1` 以 base64 传入 JSON 载荷，用 DOM API 建 XML，不拼字符串
 - 会话标题取自 `ctx.sessionTitle`，耗时来自 `running → idle` 的时间差，结束状态与摘要来自 `session/event` 里的 `turn/end` 与 `assistant/message` 缓存
-- 点通知的链路：通知带 `activationType="protocol"` + `launch="dsh-session-toast:?session=<id>"` → 协议注册指向 `wscript.exe //B //Nologo launch.vbs "%1"`（插件激活时用 `reg.exe` 写注册表；`wscript` 是 GUI 进程，从它启动才不会闪黑窗）→ `launch.vbs` 直接把这条 URL 写进 `%TEMP%\dsh-session-toast-pending.txt` 并拉起 `dsh://open` → 页面里的 `client.js` 一直挂着一个长轮询 `GET /dsh-session-toast-v2/pending?wait=20000`，宿主每 120 毫秒看一眼那个文件、一出现就立刻回包 → 取到 id 就调 `ctx.uiWorkspace.openSession(id)` → `POST /dsh-session-toast-v2/ack` 回报成败（只在 debug 日志里可见）
+- 点通知的链路：通知带 `activationType="protocol"` + `launch="dsh-session-toast:?session=<id>"` → 协议注册指向 `wscript.exe //B //Nologo launch.vbs "%1"`（插件激活时用 `reg.exe` 写注册表；`wscript` 是 GUI 进程，从它启动才不会闪黑窗）→ `launch.vbs` 直接把这条 URL 写进 `%TEMP%\dsh-session-toast-pending.txt` 并拉起 `dsh://open` → 页面里的 `client.js` 一直挂着一个长轮询 `GET /dsh-session-toast-v2/pending?wait=20000`，宿主用 `fs.watch` 盯着那个文件、一落盘就立刻回包 → 取到 id 就调 `ctx.uiWorkspace.openSession(id)` → `POST /dsh-session-toast-v2/ack` 回报成败（只在 debug 日志里可见）
 - 为什么这条链路不慢：点击处理器只做「写一个文件 + 拉起 `dsh://open`」两件事，全程在 `wscript` 里（约 60 毫秒）。1.0.1 及以前是 `launch.vbs` 起一个 PowerShell 再写文件（冷启动约 860 毫秒），加上页面每 1.5 秒一次的轮询，单击到切会话接近 2 秒。现在没有 PowerShell、也没有等待下一次轮询，实测点击到页面收到会话 id 约 0.25 秒。`jump.ps1` 保留给旧版注册表条目（老安装的注册表命令也没变，仍指向 `launch.vbs`，所以升级后不用重新注册就变快）
 - 路由路径带版本号：升级插件时旧代码代仍会占着自己的路由，直到 DSH 重启，所以新代码用新路径，浏览器半先探新路径再回落旧路径
 - 插件页面的开关走同一条路由：`GET/POST /dsh-session-toast-v2/settings` 读写设置，「试听」走 `POST …/preview`，「选择文件」走 `POST …/pick`（宿主进程里拉起 PowerShell 的原生文件框）；面板注册在 `plugins.bundle.config` 槽位（key 为包名 `dsh-session-toast-notification`），用平台自带的 `react` 手写渲染，不依赖其它插件
@@ -245,6 +245,36 @@ macOS 上用的是另一条链路，因为普通进程没法像 Windows 那样�
 - 音量：Windows 的系统通知音无法带音量，所以 `toast.ps1` 把三个系统音映射到 `%WINDIR%\Media\Windows Notify *.wav`，与自带 mp3、自定义文件统一用 MCI 播放，并在 `volume < 100` 时发 `setaudio <alias> volume to <volume*10>`
 - 自定义音效：宿主把 `custom:<名字>` 或自带音效 id 解析成 `file:<路径>` 交给 `toast.ps1`，脚本把通知音频设为静音后用 MCI（`winmm.mciSendString`）播放，播放完才退出，所以短促的提示音不会被截断
 - goal 模式：在 `session/event` 里跟 `goal/change` 事件拿到该会话的 phase，`active` 期间不弹，`complete` / `blocked` 那一轮把标题换成「🎯 目标完成」/「⛔ 目标受阻」
+
+## 资源占用
+
+在一台 Windows 11 机器上实测（DSH 0.2.2-rc.5，32 GB 内存）。结论先说：**闲置时基本不占资源，干活时每弹一次通知会短暂出现一个 PowerShell 进程。**
+
+| 位置 | 内容 | 实测 |
+| --- | --- | --- |
+| 宿主半内存 | 4 个事件监听 + 几张上限 200 条的表 | 堆增量在测量噪声内（< 1 MB），跑 10 万个事件也不涨 |
+| 宿主半 CPU | `session/event` 分发 | 约 0.3 µs/事件；一轮 200 事件的密集回合合计 0.06 ms |
+| 页面半网络 | 点击回传用的长轮询 | 每 20 秒一个请求（约 4300 个/天），每次约 15 ms，全在 `127.0.0.1` 上 |
+| 页面半 CPU | 等点击时 | 0（`fs.watch` 事件驱动，不再定时轮询文件） |
+| 磁盘 | 插件包（不含 `.git`） | 约 414 KB，其中 8 个内置音效占 172 KB |
+| 用户数据 | `%DSH_HOME%\session-toast\settings.json` | 约 0.35 KB |
+| 外网 | —— | 无。所有请求都是本机回环 |
+
+**每次弹窗的临时进程**（这是唯一有实际重量的部分）：
+
+| 场景 | 存活时长 | CPU 时间 | 峰值内存 |
+| --- | --- | --- | --- |
+| PowerShell 空载（基线） | 约 2.5 s | 约 0.95 s | 约 78 MB |
+| 静音通知 | 3–3.5 s | 1.4–1.8 s | 约 96 MB |
+| 短音效（如 `zcode-pop`，296 ms） | 4–5 s | 1.1–1.9 s | 约 107 MB |
+| 长音效（如 `task-completed`，2.5 s） | 6–15 s | 约 1.7 s | 约 107 MB |
+
+几点说明：
+
+- 进程不是常驻的，通知消失后就退出，不会累积
+- 基线占大头：空载的 Windows PowerShell 5.1 本身就要约 78 MB / 2.5 s，插件自己的逻辑只多 0.5–1 s、约 20 MB
+- 音效时长会直接加在进程寿命上（要等播完），所以选长音效每次会多占几秒
+- 这是「用系统原生通知」的固有成本。换成页面内自己画横幅（不产生子进程）能省掉这 100 MB，但通知就只能在 DSH 窗口里显示，窗口关掉或不看的时候就收不到
 
 ## 限制
 
