@@ -48,12 +48,12 @@
       },
       "versions": [
         {
-          "version": "1.1.0",
-          "publishTimestamp": 1796376116,
+          "version": "1.1.1",
+          "publishTimestamp": 1796378258,
           "source": {
             "type": "git",
             "url": "https://github.com/Jae1010/dsh-session-toast-notification.git",
-            "commit": "b03786c419ba8520cb55c01071fd363f3f6e9c7c"
+            "commit": "efe14129d9afb268f40c860676baf19c95c8270d"
           },
           "engines": {
             "dsh": ">=0.2.2-rc.5"
