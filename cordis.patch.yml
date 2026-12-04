@@ -43,6 +43,12 @@
         quietComplete: ''
         quietQuestion: ''
         quietApproval: ''
+        # How long a popup stays on screen, in whole seconds (1-25). Windows
+        # itself only knows "about 5 s" and "about 25 s", so any other value is
+        # made exact by withdrawing the notice at that second. A notice that
+        # carries buttons always gets the 25 s span so it can still be clicked.
+        # The plugin page edits this as a number box.
+        toastSeconds: 5
         minDurationMs: 0
         # Notification backend, defaults to the running platform: win32 posts a
         # WinRT toast (with buttons), darwin hands the notice to the page or to

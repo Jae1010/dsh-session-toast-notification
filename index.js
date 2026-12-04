@@ -47,7 +47,13 @@ const PROTOCOL = 'dsh-session-toast'
 const ROUTE = '/dsh-session-toast-v2'
 /** Path used before 1.1.0; the client still falls back to it. */
 const LEGACY_ROUTE = '/dsh-session-toast'
-const PENDING_FILE = join(tmpdir(), 'dsh-session-toast-pending.txt')
+/**
+ * Where the click handler leaves "which session/button was clicked". It has to
+ * sit in a directory both the protocol handler (`launch.vbs`, in `%TEMP%`) and
+ * this process agree on; the override exists so tests do not fight a live page
+ * over the same file.
+ */
+const PENDING_FILE = join(process.env.DSH_SESSION_TOAST_TMP || tmpdir(), 'dsh-session-toast-pending.txt')
 /**
  * A click used to wait for the page's next poll (up to 1.5 s on top of the
  * handler's own start-up). `GET …/pending?wait=<ms>` holds the request open
@@ -123,6 +129,14 @@ const DEFAULTS = {
   quietComplete: '',
   quietQuestion: '',
   quietApproval: '',
+  /**
+   * How long a popup stays on screen, in seconds. Windows itself only knows
+   * "short" (about 5 s) and "long" (about 25 s), so anything else is done by
+   * asking for the long span and withdrawing the notice at the chosen moment.
+   */
+  toastSeconds: 5,
+  /** Per-session bells: `{ [sessionId]: { sound: boolean, toast: boolean } }`. */
+  sessionMutes: {},
   /** Extra sounds named by the user, `{ name: 'C:\\path\\sound.wav' }`. */
   customSounds: {},
   clickToOpen: true,
@@ -263,6 +277,7 @@ export function apply(ctx, config) {
     'soundComplete', 'soundQuestion', 'soundApproval', 'customSounds',
     'volumeComplete', 'volumeQuestion', 'volumeApproval',
     'quietComplete', 'quietQuestion', 'quietApproval',
+    'toastSeconds',
   ]
   /** Panel keys that hold a sound name rather than a switch. */
   const SOUND_KEYS = new Set(['soundComplete', 'soundQuestion', 'soundApproval'])
@@ -276,6 +291,12 @@ export function apply(ctx, config) {
   /** Panel keys that hold a mute window, empty when the window is off. */
   const QUIET_KEYS = new Set(['quietComplete', 'quietQuestion', 'quietApproval'])
   const QUIET_PATTERN = /^([01]?\d|2[0-3]):[0-5]\d-([01]?\d|2[0-3]):[0-5]\d$/
+  /** Windows only keeps a banner up for these two spans; any other stay is made
+   * exact by withdrawing the notice ourselves at the chosen second. */
+  const TOAST_SHORT_SECONDS = 5
+  const TOAST_LONG_SECONDS = 25
+  const TOAST_SECONDS_MIN = 1
+  const TOAST_SECONDS_MAX = TOAST_LONG_SECONDS
   const store = pickStore(readStore())
   mergeStore(store)
 
@@ -306,11 +327,50 @@ export function apply(ctx, config) {
     return Date.now() - presence.at < 120_000
   }
 
+  /**
+   * The per-session bells the composer's bell button flips: `sound: false` keeps
+   * the notice but drops its chime, `toast: false` drops the notice entirely.
+   * They live next to the global switches because the same session may deserve
+   * a different answer in the middle of a long task.
+   */
+  function sessionMuteOf(sessionId) {
+    const all = settings.sessionMutes
+    if (!sessionId || !all || typeof all !== 'object') return undefined
+    const entry = all[sessionId]
+    return entry && typeof entry === 'object' ? entry : undefined
+  }
+
+  function setSessionMute(sessionId, patch) {
+    const id = String(sessionId || '')
+    if (!id) return undefined
+    const all = { ...(settings.sessionMutes && typeof settings.sessionMutes === 'object' ? settings.sessionMutes : {}) }
+    const entry = { ...(all[id] && typeof all[id] === 'object' ? all[id] : {}) }
+    if (typeof patch?.sound === 'boolean') entry.sound = patch.sound
+    if (typeof patch?.toast === 'boolean') entry.toast = patch.toast
+    if (entry.sound === true && entry.toast === true) delete all[id]
+    else all[id] = entry
+    // A forgotten entry must not grow the settings file without bound.
+    const ids = Object.keys(all)
+    if (ids.length > 50) delete all[ids[0]]
+    settings.sessionMutes = all
+    store.sessionMutes = all
+    void writeStore(store)
+    report(`session mute session=${id} sound=${entry.sound === false ? 'off' : 'on'} toast=${entry.toast === false ? 'off' : 'on'}`)
+    return { sessionId: id, sound: entry.sound !== false, toast: entry.toast !== false }
+  }
+
   /** Playback level for one kind of notification. */
   function volumeFor(kind) {
     const key = kind === 'question' ? 'volumeQuestion' : kind === 'approval' ? 'volumeApproval' : 'volumeComplete'
     const level = Number(settings[key])
     return Number.isFinite(level) ? Math.max(0, Math.min(100, Math.round(level))) : 100
+  }
+
+  /** How long the popup should stay, in whole seconds. */
+  function toastSeconds() {
+    const value = Number(settings.toastSeconds)
+    if (!Number.isFinite(value)) return TOAST_SHORT_SECONDS
+    return Math.max(TOAST_SECONDS_MIN, Math.min(TOAST_SECONDS_MAX, Math.round(value)))
   }
 
   /** True when the clock is inside this kind's mute window. */
@@ -357,6 +417,11 @@ export function apply(ctx, config) {
         const window = String(entry ?? '').trim()
         if (window === '') picked[key] = ''
         else if (QUIET_PATTERN.test(window)) picked[key] = window
+        continue
+      }
+      if (key === 'toastSeconds') {
+        const seconds = Number(entry)
+        if (Number.isFinite(seconds)) picked.toastSeconds = Math.max(TOAST_SECONDS_MIN, Math.min(TOAST_SECONDS_MAX, Math.round(seconds)))
         continue
       }
       if (typeof entry === 'boolean') picked[key] = entry
@@ -905,6 +970,14 @@ export function apply(ctx, config) {
     preview,
     pick: pickSoundFile,
     presence: updatePresence,
+    /** The composer bell: read or flip the per-session sound/toast switches. */
+    sessionMute: (body) => {
+      const id = String(body?.sessionId || '')
+      if (!id) return undefined
+      if (typeof body?.sound === 'boolean' || typeof body?.toast === 'boolean') return setSessionMute(id, body)
+      const entry = sessionMuteOf(id)
+      return { sessionId: id, sound: entry?.sound !== false, toast: entry?.toast !== false }
+    },
     /** Notifications waiting for a live page to show them (macOS only). */
     inbox: listInbox,
     claim: claimMac,
@@ -1128,9 +1201,17 @@ export function apply(ctx, config) {
   }
 
   function notify(kind, sessionId, lines, sound, extra) {
+    const id = String(sessionId || '')
+    // Bells flipped from the composer are per conversation: the bell button is
+    // right there while the task runs, so it answers "this one, not the rest".
+    const sessionMute = sessionMuteOf(id)
+    if (sessionMute?.toast === false) {
+      report(`notify skipped: session toast off kind=${kind} session=${id}`)
+      return
+    }
     const quiet = inQuietWindow(kind)
     const volume = volumeFor(kind)
-    const muted = quiet || volume <= 0
+    const muted = quiet || volume <= 0 || sessionMute?.sound === false
     // Only the first three text elements reach the screen.
     const texts = (Array.isArray(lines) ? lines : [])
       .filter((line) => typeof line === 'string' && line.trim() !== '')
@@ -1138,7 +1219,7 @@ export function apply(ctx, config) {
     if (isMac) {
       const item = {
         kind,
-        sessionId: String(sessionId || ''),
+        sessionId: id,
         lines: texts,
         // Keep the friendly name: the page streams the file through our route
         // so it can play it at the requested volume.
@@ -1154,6 +1235,8 @@ export function apply(ctx, config) {
       deliverMac(item)
       return
     }
+    const staySeconds = toastSeconds()
+    const hasActions = Array.isArray(extra?.actions) && extra.actions.length > 0
     const payload = {
       appId: String(settings.appId),
       tag: sessionTag(sessionId),
@@ -1161,6 +1244,11 @@ export function apply(ctx, config) {
       sound: muted ? 'silent' : resolveSound(sound, settings.customSounds),
       volume,
       lines: texts,
+      // Windows picks one of two spans, so ask for the one that covers the
+      // requested stay and withdraw the notice ourselves afterwards. Asking for
+      // "short" on a seven-second stay would let Windows drop it at five.
+      duration: hasActions || staySeconds > TOAST_SHORT_SECONDS ? 'long' : 'short',
+      showSeconds: staySeconds,
     }
     if (extra && Array.isArray(extra.actions) && extra.actions.length > 0) payload.actions = extra.actions
     // Blink the taskbar button of this process next to the notification; the
@@ -1173,7 +1261,7 @@ export function apply(ctx, config) {
       payload.activationType = 'protocol'
       payload.launch = `${PROTOCOL}:?session=${encodeURIComponent(sessionId)}`
     }
-    report(`notify kind=${kind} session=${sessionId || '-'} sound=${payload.sound} volume=${volume} quiet=${quiet} flash=${payload.flash ? 'yes' : 'no'} click=${payload.launch ? 'yes' : 'no'} actions=${payload.actions ? payload.actions.length : 0} lines=${JSON.stringify(texts)}`)
+    report(`notify kind=${kind} session=${sessionId || '-'} sound=${payload.sound} volume=${volume} quiet=${quiet} duration=${payload.duration} seconds=${payload.showSeconds} flash=${payload.flash ? 'yes' : 'no'} click=${payload.launch ? 'yes' : 'no'} actions=${payload.actions ? payload.actions.length : 0} lines=${JSON.stringify(texts)}`)
     showToast(payload, report)
   }
 }
@@ -1368,7 +1456,7 @@ async function writeStore(values) {
  * Loopback callers only.
  */
 function createClickHandler(bridge) {
-  const { report, panel, preview, pick, presence, decide, inbox, claim, sound, step } = bridge
+  const { report, panel, preview, pick, presence, decide, inbox, claim, sound, step, sessionMute } = bridge
 
   return async function handler(req, res) {
     try {
@@ -1402,6 +1490,19 @@ function createClickHandler(bridge) {
         presence(parseJson(await readBody(req, 800)))
         res.statusCode = 204
         res.end()
+        return
+      }
+
+      // The bell in the composer tool row: GET reads the switches for the
+      // conversation on screen, POST flips one of them.
+      if (url.startsWith(`${ROUTE}/session-mute`)) {
+        if (req.method === 'POST') {
+          const body = parseJson(await readBody(req, 800))
+          sendJson(res, 200, sessionMute(body) || null)
+          return
+        }
+        const query = new URL(url, 'http://127.0.0.1').searchParams
+        sendJson(res, 200, sessionMute({ sessionId: query.get('session') || '' }) || null)
         return
       }
 

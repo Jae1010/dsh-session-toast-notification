@@ -44,6 +44,11 @@ window.__ModuleLoader__.load({
     })()
     /** Package name is also the key of the bundle-configuration slot. */
     var BUNDLE = 'dsh-session-toast-notification'
+    // How long a popup stays: any whole second the user types. Windows itself
+    // only knows two spans, so the host withdraws the notice at that moment.
+    var TOAST_SECONDS_DEFAULT = 5
+    var TOAST_SECONDS_MIN = 1
+    var TOAST_SECONDS_MAX = 25
 
     var React = null
     try {
@@ -63,6 +68,7 @@ window.__ModuleLoader__.load({
       refreshCopy()
       startClickWatcher(ctx)
       startPresence(ctx)
+      startSessionBell(ctx)
       startMacNotifier(ctx)
       startGrantWatcher(ctx)
       registerSettings(ctx)
@@ -323,6 +329,182 @@ window.__ModuleLoader__.load({
       }, [sessionId])
 
       return null
+    }
+
+    // ---------------------------------------------------------------------
+    // The two bells in the composer tool row
+    // ---------------------------------------------------------------------
+    //
+    // Per-conversation, because the question "not this one" is asked while the
+    // task is running and the composer is the only place the user is already
+    // looking. The left bell drops the chime, the right one drops the popup
+    // itself; both are remembered by the host for this session id.
+
+    function startSessionBell(ctx) {
+      if (!React || !ctx.slots || typeof ctx.slots.inject !== 'function') return
+      try {
+        ctx.slots.inject('conversation.input.left', function () {
+          return ctx.slots.register({
+            name: 'conversation.input.left',
+            id: 'session-toast-bell',
+            order: 31,
+            label: function () { return COPY.bellLabel },
+          }, SessionBells)
+        })
+      } catch (error) {
+        console.warn('[session-toast] composer bells not registered', error)
+      }
+    }
+
+    /** Read or flip the per-session switches; a failure leaves the bells alone. */
+    async function readSessionMute(sessionId) {
+      for (const base of BASES) {
+        try {
+          const response = await fetch(base + '/session-mute?session=' + encodeURIComponent(sessionId), {
+            headers: { accept: 'application/json' },
+            cache: 'no-store',
+          })
+          if (!response.ok) continue
+          const body = await response.json()
+          if (body && typeof body === 'object') return body
+        } catch {
+          // Try the next path.
+        }
+      }
+      return null
+    }
+
+    async function writeSessionMute(sessionId, patch) {
+      for (const base of BASES) {
+        try {
+          const response = await fetch(base + '/session-mute', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(Object.assign({ sessionId: sessionId }, patch)),
+          })
+          if (!response.ok) continue
+          const body = await response.json()
+          if (body && typeof body === 'object') return body
+        } catch {
+          // Try the next path.
+        }
+      }
+      return null
+    }
+
+    function SessionBells(props) {
+      usePageLanguage()
+      var sessionId = props && props.sessionId ? String(props.sessionId) : ''
+      var loaded = React.useState({ sound: true, toast: true })
+      var state = loaded[0]
+      var setState = loaded[1]
+
+      React.useEffect(function () {
+        if (!sessionId) return undefined
+        var alive = true
+        readSessionMute(sessionId).then(function (body) {
+          if (!alive || !body) return
+          setState({ sound: body.sound !== false, toast: body.toast !== false })
+        })
+        return function () {
+          alive = false
+        }
+      }, [sessionId])
+
+      function flip(key) {
+        if (!sessionId) return
+        var next = Object.assign({}, state)
+        next[key] = !state[key]
+        setState(next)
+        writeSessionMute(sessionId, next).then(function (body) {
+          if (body) setState({ sound: body.sound !== false, toast: body.toast !== false })
+        })
+      }
+
+      if (!sessionId) return null
+      return h('div', { style: styleBellGroup },
+        bellButton({
+          key: 'sound',
+          label: state.sound ? COPY.bellSoundOn : COPY.bellSoundOff,
+          on: state.sound,
+          onClick: function () { flip('sound') },
+          quiet: !state.sound,
+          kind: 'sound',
+        }),
+        bellButton({
+          key: 'toast',
+          label: state.toast ? COPY.bellToastOn : COPY.bellToastOff,
+          on: state.toast,
+          onClick: function () { flip('toast') },
+          quiet: !state.toast,
+          kind: 'toast',
+        }),
+      )
+    }
+
+    /** A bell at the composer's icon size; a slash through it when it is off. */
+    function bellButton(options) {
+      var size = 15
+      // Glyph and the "off" slash share one svg so the slash is always drawn on
+      // the icon itself, inside the glyph's own bounds — a second overlay svg
+      // spanning the whole button reads as a stray line next to the icon.
+      var slash = options.quiet
+        ? h('path', {
+          d: 'M4.6 11.4 11.4 4.6',
+          stroke: 'currentColor',
+          strokeWidth: 1.5,
+          strokeLinecap: 'round',
+        })
+        : null
+      return h('button', {
+        type: 'button',
+        title: options.label,
+        'aria-label': options.label,
+        'aria-pressed': options.on,
+        onClick: options.onClick,
+        style: styleBellButton,
+      },
+        h('svg', {
+          width: size,
+          height: size,
+          viewBox: '0 0 16 16',
+          fill: 'none',
+          'aria-hidden': 'true',
+          focusable: 'false',
+          style: { opacity: options.on ? 1 : 0.5, display: 'block' },
+        },
+          // The body second button is drawn as a notification card so the two
+          // bells are told apart at a glance: chime left, popup right.
+          options.kind === 'toast'
+            ? h('rect', {
+              x: '1.8',
+              y: '3.2',
+              width: '12.4',
+              height: '8.2',
+              rx: '2',
+              stroke: 'currentColor',
+              strokeWidth: 1.3,
+            })
+            : h('path', {
+              d: 'M8 2.6a3.9 3.9 0 0 0-3.9 3.9v2.3c0 .8-.3 1.5-.8 2.1l-.6.7h10.6l-.6-.7c-.5-.6-.8-1.3-.8-2.1V6.5A3.9 3.9 0 0 0 8 2.6Z',
+              stroke: 'currentColor',
+              strokeWidth: 1.3,
+              strokeLinejoin: 'round',
+            }),
+          options.kind === 'sound'
+            ? h('path', {
+              d: 'M6.5 12.2h3a1.5 1.5 0 0 1-3 0Z',
+              fill: 'currentColor',
+            })
+            : h('path', {
+              d: 'M4.6 5.6h6.8M8 5.9v3.9M6.3 13.4l3.4-2.6',
+              stroke: 'currentColor',
+              strokeWidth: 1.2,
+              strokeLinecap: 'round',
+            }),
+          slash,
+        ),
+      )
     }
 
     // ---------------------------------------------------------------------
@@ -864,6 +1046,10 @@ window.__ModuleLoader__.load({
           disabled: macBrowser,
           onChange: function (next) { save({ flashTaskbar: next }) },
         })),
+        row(COPY.duration, COPY.durationHint, durationPicker(
+          values.toastSeconds,
+          function (next) { save({ toastSeconds: next }) },
+        )),
 
         h('div', { style: styleHeading }, COPY.behavior),
         row(COPY.reply, macBrowser ? COPY.replyHintMac : COPY.replyHint, Toggle({
@@ -969,6 +1155,38 @@ window.__ModuleLoader__.load({
           style: styleGhost,
         }, COPY.preview),
       )
+    }
+
+    // Any whole second, typed by hand. Windows only knows two spans, so the
+    // host makes the exact stay by withdrawing the notice at that moment.
+    function durationPicker(value, onChange) {
+      var current = Number(value)
+      if (!isFinite(current) || current <= 0) current = TOAST_SECONDS_DEFAULT
+      return h('div', { style: styleCluster },
+        h('input', {
+          type: 'number',
+          min: TOAST_SECONDS_MIN,
+          max: TOAST_SECONDS_MAX,
+          step: 1,
+          defaultValue: String(current),
+          style: styleSeconds,
+          'aria-label': COPY.duration,
+          title: COPY.durationHint,
+          onBlur: function (event) { commit(event.target.value) },
+          onKeyDown: function (event) {
+            if (event.key === 'Enter') commit(event.target.value)
+          },
+        }),
+        h('span', { style: styleMeter }, COPY.durationUnit),
+      )
+
+      function commit(raw) {
+        var next = Math.round(Number(raw))
+        if (!isFinite(next)) next = TOAST_SECONDS_DEFAULT
+        next = Math.max(TOAST_SECONDS_MIN, Math.min(TOAST_SECONDS_MAX, next))
+        if (next === current) return
+        onChange(next)
+      }
     }
 
     function volumeSlider(value, onChange) {
@@ -1144,6 +1362,22 @@ window.__ModuleLoader__.load({
     var styleLabel = { display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }
     var styleHint = { fontSize: 11.5, opacity: 0.55, lineHeight: 1.35 }
     var styleCluster = { display: 'flex', alignItems: 'center', gap: 8, flex: '0 0 auto' }
+    // The two composer bells sit side by side with no frame of their own, like
+    // every other control in that row.
+    var styleBellGroup = { display: 'flex', alignItems: 'center', gap: 0 }
+    var styleBellButton = {
+      position: 'relative',
+      display: 'inline-flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      background: 'transparent',
+      border: 'none',
+      color: 'inherit',
+      cursor: 'pointer',
+      padding: '5px',
+      borderRadius: 6,
+      lineHeight: 0,
+    }
     var styleSelect = {
       font: 'inherit',
       fontSize: 12,
@@ -1153,6 +1387,18 @@ window.__ModuleLoader__.load({
       borderRadius: 8,
       padding: '3px 6px',
       cursor: 'pointer',
+    }
+    // A number box, not a slider: the point is typing an exact second.
+    var styleSeconds = {
+      font: 'inherit',
+      fontSize: 12,
+      color: 'inherit',
+      background: 'rgba(128,128,128,0.12)',
+      border: '1px solid rgba(128,128,128,0.3)',
+      borderRadius: 8,
+      padding: '3px 6px',
+      width: 64,
+      textAlign: 'right',
     }
     var styleGhost = {
       font: 'inherit',
@@ -1229,6 +1475,9 @@ window.__ModuleLoader__.load({
       flash: '任务栏图标闪烁',
       flashHint: '弹窗同时闪烁任务栏，直到窗口回到前台（仅 Windows）',
       flashHintMac: '仅 Windows 支持：macOS 不允许一个应用去闪烁别的应用的窗口，这个开关在 macOS 上不生效',
+      duration: '弹窗停留时间',
+      durationHint: `默认 ${TOAST_SECONDS_DEFAULT} 秒，可填 1–${TOAST_SECONDS_MAX} 之间的任意秒数；带按钮的通知会停到 25 秒，方便点`,
+      durationUnit: '秒',
       click: '点击通知返回该会话',
       clickHint: '关闭后通知只是提示，不再跳转',
       soundComplete: '完成提示音',
@@ -1252,6 +1501,13 @@ window.__ModuleLoader__.load({
       quietHint: '开启后这段时间不响，默认 22:00 → 08:00；跨午夜也支持',
       quietActive: function (list) { return '现在正处于静音时段（' + list + '），这段时间不响' },
       listJoin: '、',
+      // The two composer bells act on this conversation only, so every string
+      // says so; each one also states what a click will do.
+      bellLabel: '本会话通知',
+      bellSoundOn: '本会话提示音：开（点击静音）',
+      bellSoundOff: '本会话提示音：已静音（点击恢复）',
+      bellToastOn: '本会话弹窗：开（点击关闭）',
+      bellToastOff: '本会话弹窗：已关闭（点击恢复）',
       customSounds: '自定义提示音',
       customSoundPrefix: '自定义：',
       addCustom: '添加提示音',
@@ -1297,6 +1553,9 @@ window.__ModuleLoader__.load({
       flash: 'Blink the taskbar icon',
       flashHint: 'Flash the taskbar button too, until the window comes forward (Windows only)',
       flashHintMac: 'Windows only: macOS does not let one app flash another app\'s window, so this switch does nothing on macOS',
+      duration: 'How long a popup stays',
+      durationHint: `Five seconds by default; type any whole number of seconds from 1 to ${TOAST_SECONDS_MAX}. A popup with buttons stays for 25 seconds so it can be clicked`,
+      durationUnit: 's',
       click: 'Click a notification to open that session',
       clickHint: 'Off leaves the notification informational only',
       soundComplete: 'Turn-finished sound',
@@ -1320,6 +1579,13 @@ window.__ModuleLoader__.load({
       quietHint: 'Turn it on to stay silent in that window; defaults to 22:00 → 08:00 and crosses midnight',
       quietActive: function (list) { return 'Quiet hours are active right now (' + list + ') - those notices stay silent' },
       listJoin: ', ',
+      // The two composer bells act on this conversation only, so every string
+      // says so; each one also states what a click will do.
+      bellLabel: 'Notifications for this session',
+      bellSoundOn: 'Sound for this session: on (click to mute)',
+      bellSoundOff: 'Sound for this session: muted (click to unmute)',
+      bellToastOn: 'Popup for this session: on (click to turn off)',
+      bellToastOff: 'Popup for this session: off (click to turn on)',
       customSounds: 'Custom sounds',
       customSoundPrefix: 'Custom: ',
       addCustom: 'Add a sound',
