@@ -612,8 +612,8 @@ export function apply(ctx, config) {
     })).filter((action) => action.label !== '')
   }
 
-  function approvalLines(session, toolName, reason) {
-    const title = titleOf(session)
+  function approvalLines(session, agent, toolName, reason) {
+    const title = titleOf(session, agent)
     const folder = shortenDirectory(session?.header?.cwd)
     const lines = [`${strings.approval} · ${title}`]
     if (folder) lines.push(strings.folder(folder))
@@ -622,14 +622,14 @@ export function apply(ctx, config) {
     return lines
   }
 
-  function notifyApproval(session, toolName, reason, extra) {
+  function notifyApproval(session, agent, toolName, reason, extra) {
     const sessionId = String(session?.id || '')
     if (settings.notifyApprovals === false) return
     if (watching(sessionId)) {
       report(`skip focused approval session=${sessionId || '-'}`)
       return
     }
-    notify('approval', sessionId, approvalLines(session, toolName, reason), settings.soundApproval, extra)
+    notify('approval', sessionId, approvalLines(session, agent, toolName, reason), settings.soundApproval, extra)
   }
 
   ctx.on('session/event', (session, event) => {
@@ -655,7 +655,7 @@ export function apply(ctx, config) {
         if (String(event.data?.name || '') === 'ask_user_question') {
           const callId = String(event.data?.callId || event.data?.id || '')
           if (announce(`${id}|question|${callId}`)) {
-            announceQuestion(session, null, questionsFromCall(event.data), id, callId)
+            announceQuestion(session, agentOf(id), questionsFromCall(event.data), id, callId)
           }
         }
         return
@@ -673,7 +673,7 @@ export function apply(ctx, config) {
           const extra = settings.replyInToast !== false && settings.clickToOpen !== false && callId
             ? { actions: approvalActions(callId) }
             : undefined
-          notifyApproval(session, data.toolName, data.reason, extra)
+          notifyApproval(session, agentOf(id), data.toolName, data.reason, extra)
         }
         return
       }
@@ -829,7 +829,7 @@ export function apply(ctx, config) {
     // notification and the app keeps the request. macOS never has buttons, so
     // there is nothing to wait for there either.
     if (isMac || settings.replyInToast === false || !callId) {
-      notifyApproval(session, toolName, reason)
+      notifyApproval(session, agent, toolName, reason)
       return next()
     }
 
@@ -875,7 +875,7 @@ export function apply(ctx, config) {
         },
       })
 
-      notifyApproval(session, toolName, reason, { actions: approvalActions(callId) })
+      notifyApproval(session, agent, toolName, reason, { actions: approvalActions(callId) })
     }).then((outcome) => (outcome === 'delegate' ? next() : outcome))
   })
 
@@ -1105,9 +1105,26 @@ export function apply(ctx, config) {
 
   function titleOf(session, agent) {
     const sessionId = String(session?.id || '')
-    return readTitle(ctx, session, agent, titles.get(sessionId))
+    const title = readTitle(ctx, session, agent, titles.get(sessionId))
+    if (title) rememberTitle(sessionId, title)
+    return title
       || truncate(prompts.get(sessionId) || '', 40)
       || strings.untitled
+  }
+
+  /**
+   * The live Agent for a session id. Log-driven notification paths only carry a
+   * `Session`, but the agent name is the last-resort title, so it is worth
+   * asking the agent registry for it before giving up.
+   */
+  function agentOf(sessionId) {
+    if (!sessionId) return undefined
+    try {
+      const registry = lookupService(ctx, 'agents')
+      return registry?.get?.(sessionId)
+    } catch {
+      return undefined
+    }
   }
 
   function notify(kind, sessionId, lines, sound, extra) {
@@ -1605,23 +1622,55 @@ function resolveLanguage(language) {
 function readTitle(ctx, session, agent, tracked) {
   if (typeof tracked === 'string' && tracked) return tracked
   try {
-    const snapshot = ctx.sessionTitle?.get?.(session)
+    const snapshot = lookupService(ctx, 'sessionTitle')?.get?.(session)
     const title = typeof snapshot?.title === 'string' ? snapshot.title.trim() : ''
     if (title) return title
   } catch {
     // A missing title service must not cost the notification.
   }
   try {
-    // `sessionTitle.get()` only folds the in-memory window; the persisted
-    // projection still holds the last title of a session that was reopened.
-    const values = ctx.sessionProjections?.snapshot?.(session, ['title'])?.values
+    // `sessionTitle.get()` only folds the in-memory window; the live projection
+    // still holds the last title of a session that was reopened.
+    const values = lookupService(ctx, 'sessionProjections')?.snapshot?.(session, ['title'])?.values
     const projected = values && typeof values.title === 'string' ? values.title.trim() : ''
     if (projected) return projected
   } catch {
     // Projection reads are best effort.
   }
+  try {
+    // The durable checkpoint answers for a session whose title event already
+    // slid out of the live window, which is the usual case for a long session.
+    const cache = lookupService(ctx, 'sessionProjectionCache')
+    const cached = cache?.cachedSnapshot?.(session?.header, ['title'])
+    const stored = cached?.values && typeof cached.values.title === 'string'
+      ? cached.values.title.trim()
+      : ''
+    if (stored) return stored
+  } catch {
+    // A missing cache must not cost the notification.
+  }
   const name = agent?.name
   return typeof name === 'string' ? name.trim() : ''
+}
+
+/**
+ * Read one optional service without declaring it as a hard dependency.
+ * `ctx.reflect.get(name)` is cordis' own resolution path and deliberately skips
+ * the inject requirement, so an installation that simply lacks the service
+ * answers `undefined` instead of throwing a missing-dependency error.
+ */
+function lookupService(ctx, name) {
+  try {
+    const found = ctx?.reflect?.get?.(name)
+    if (found) return found
+  } catch {
+    // Not provided on this installation: fall through to the direct read.
+  }
+  try {
+    return ctx?.[name]
+  } catch {
+    return undefined
+  }
 }
 
 function messageText(message) {
