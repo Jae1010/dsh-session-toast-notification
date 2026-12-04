@@ -134,9 +134,11 @@ try {
 
   $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
   $toast = $xml.CreateElement('toast')
-  # A plain toast is dismissed after a few seconds; "long" keeps the body and
-  # the buttons on screen long enough to read and act on them.
-  $toast.SetAttribute('duration', 'long')
+  # Windows only honours two spans: "short" (about 5 s) and "long" (about 25 s).
+  # Anything else is ignored and the banner falls back to short.
+  $duration = [string]$data.duration
+  if ($duration -eq 'long') { $toast.SetAttribute('duration', 'long') }
+  else { $toast.SetAttribute('duration', 'short') }
 
   # Clicking the body activates `launch` through the given activation type;
   # the plugin registers a `dsh-session-toast:` protocol for that.
@@ -194,7 +196,10 @@ try {
     $audio.SetAttribute('src', $sound)
   }
   $toast.AppendChild($audio) | Out-Null
-$actions = @($data.actions)
+# `@($data.actions)` on an absent field yields one $null element, so Count would
+# be 1 even with no buttons; both the <actions> node and the "leave the notice
+# alone" rule have to see real entries only.
+$actions = @($data.actions) | Where-Object { $_ -ne $null }
   if ($actions.Count -gt 0) {
     $actionsNode = $xml.CreateElement('actions')
     $toast.AppendChild($actionsNode) | Out-Null
@@ -230,6 +235,7 @@ $actions = @($data.actions)
   if ([string]::IsNullOrWhiteSpace($appId)) { $appId = 'com.deepseek.dsh' }
 
   $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId)
+  $started = Get-Date
   $notifier.Show($notification)
 
   # Blink the taskbar button next to the notification; the sound follows so the
@@ -241,6 +247,21 @@ $actions = @($data.actions)
 
   if ($soundFile -and (Test-Path -LiteralPath $soundFile)) {
     Play-SoundFile $soundFile $volume
+  }
+
+  # Windows itself only knows the two spans above, so an exact stay is made by
+  # withdrawing the notice at the requested second. A notice with buttons is
+  # left alone: pulling it would take the buttons away before they are pressed.
+  $stay = 0
+  if ($notifier -and -not [string]::IsNullOrWhiteSpace($tag) -and $actions.Count -eq 0) {
+    try { $stay = [int]$data.showSeconds } catch { $stay = 0 }
+  }
+  if ($stay -gt 0) {
+    $waited = ((Get-Date) - $started).TotalSeconds
+    if ($waited -lt $stay) { Start-Sleep -Seconds ([Math]::Ceiling($stay - $waited)) }
+    $history = [Windows.UI.Notifications.ToastNotificationManager]::History
+    $history.Remove($tag, $group, $appId)
+    Write-Output ('hidden after ' + $stay + 's')
   }
 
   Write-Output 'ok'
