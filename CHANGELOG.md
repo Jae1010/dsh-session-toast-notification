@@ -2,6 +2,14 @@
 
 对外版本从 **1.0.0** 开始，之后按语义化版本递增：修问题升修订号（1.0.1），加功能升次版本号（1.1.0）。
 
+## 1.0.3 — 提问和授权通知也不再显示「未命名会话」
+
+- **修问题**：完成通知有会话标题，提问和授权通知却常常回落成「未命名会话」。原因有两条：提问（`tool/call`）和授权（`approval/asked`）两条链路组装文案时没有带上 agent，用不上「会话没命名时退回 agent 名」这层兜底；同时长会话的标题事件早已滑出内存窗口。
+- 现在提问和授权都带上 agent（`ctx.agents.get(sessionId)`），标题读取补上第四层兜底：本插件自己记住的标题 → `sessionTitle.get()` → `sessionProjections.snapshot(session, ['title'])` → **`sessionProjectionCache.cachedSnapshot(header, ['title'])`**（磁盘上的投影检查点，长会话和重开的会话都能读到）→ agent 名。
+- 读到标题后回填缓存，插件中途重新启用或 DSH 重启后不必再等下一次改标题。
+- 可选服务改用 `ctx.reflect.get(name)` 读取，宿主没有提供时安静跳到下一层，不会因为没声明 inject 抛错。
+- 测试补三个场景：标题来自磁盘检查点、提问通知带标题、授权通知退回 agent 名。
+
 ## 1.0.2 — 点通知跳会话不再等 2 秒
 
 - **快**：点击处理器 `launch.vbs` 不再起 PowerShell 写文件（冷启动约 860 毫秒），自己把 URL 落到 `%TEMP%`，整段约 60 毫秒。
