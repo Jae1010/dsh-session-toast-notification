@@ -59,7 +59,7 @@ window.__ModuleLoader__.load({
     var h = React ? React.createElement : null
 
     exports.name = 'dsh-session-toast-notification-client'
-    exports.inject = ['slots', 'uiWorkspace']
+    exports.inject = ['slots', 'uiWorkspace', 'sessions']
 
     exports.apply = function apply(ctx) {
       // Read the language once more here: the service exists by now even if the
@@ -536,7 +536,15 @@ window.__ModuleLoader__.load({
       while (Date.now() < deadline) {
         try {
           await ctx.uiWorkspace.openSession(sessionId)
-          return { ok: true }
+          // `openSession` returns nothing even when it did nothing useful, so
+          // ask the session service whether the workspace really holds this
+          // session as its main view. Without this check a half-applied switch
+          // looked like success and the window stayed on the previous session.
+          if (mainViewHolds(ctx, sessionId) === false) {
+            lastError = new Error('the workspace did not switch')
+          } else {
+            return { ok: true }
+          }
         } catch (error) {
           lastError = error
           // Anything except "the page does not know this session yet" is a real
@@ -546,6 +554,25 @@ window.__ModuleLoader__.load({
         await new Promise(function (resolve) { setTimeout(resolve, OPEN_RETRY_MS) })
       }
       return { ok: false, error: String((lastError && lastError.message) || lastError || 'open failed') }
+    }
+
+    /**
+     * Is this session the workspace's main view right now? Returns `undefined`
+     * when the answer cannot be read, so an unknown API never blocks a click.
+     */
+    function mainViewHolds(ctx, sessionId) {
+      try {
+        if (!ctx.sessions || typeof ctx.sessions.retainInfo !== 'function') return undefined
+        var info = ctx.sessions.retainInfo(sessionId)
+        if (!info) return undefined
+        var snapshot = typeof info.source?.getSnapshot === 'function'
+          ? info.source.getSnapshot()
+          : info.published
+        var held = snapshot && snapshot.retainedBy ? Number(snapshot.retainedBy.mainView || 0) : 0
+        return held > 0
+      } catch {
+        return undefined
+      }
     }
 
     function startClickWatcher(ctx) {
