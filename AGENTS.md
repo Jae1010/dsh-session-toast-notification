@@ -13,7 +13,9 @@
 - `index.js` —— **宿主半**。监听 `agent/status` 和 `session/event`，组装文案，用 PowerShell 5.1 + WinRT 弹通知；同时起 `/dsh-session-toast-v2/*` 路由给页面半用。
 - `client.js` —— **页面半**（浏览器里跑）。长轮询 `/pending` 执行点击回传的动作（跳会话、答题、审批）、上报 presence（当前在看哪个会话）、渲染设置面板。
 - `toast.ps1` / `launch.vbs` —— Windows 侧的两段：弹通知、把协议参数落成文件（`jump.ps1` 是 1.0.1 及以前的点击处理器，保留兼容，新链路不再走它）。
-- 点击链路要快：`launch.vbs` 只写文件 + 拉起 `dsh://open`，不要在里面再起 PowerShell（冷启动约 860 毫秒，是这个交互唯一的性能门槛）；页面侧用 `GET /pending?wait=<ms>` 长轮询，宿主用 `fs.watch` 盯那个文件（别改回定时轮询：`existsSync` 在本机实测 93 µs/次，120 ms 一轮就是每天二十几秒 CPU，而 watch 闲置时是 0）。只在 watch 装不上时才回落到 `PENDING_WAIT_POLL_MS` 轮询。
+- 点击链路要快：`launch.vbs` 只写文件 + 拉起 `dsh://open`，不要在里面再起 PowerShell（冷启动约 860 毫秒，是这个交互唯一的性能门槛）；页面侧用 `GET /pending?wait=<ms>&since=<n>` 长轮询，宿主用 `fs.watch` 盯那个文件（别改回定时轮询：`existsSync` 在本机实测 93 µs/次，120 ms 一轮就是每天二十几秒 CPU，而 watch 闲置时是 0）。只在 watch 装不上时才回落到 `PENDING_WAIT_POLL_MS` 轮询。
+- **点击不能只交给一个窗口。** 文件只有一个消费者，但桌面窗口、浏览器标签、升级前没关的旧页面可能同时在轮询；谁先读到就归谁，会让「你正在看的那个窗口」收不到这次点击（表现为跳到别的会话、或者什么都没发生）。所以读到的点击要 `publishClick()` 到进程级槽位（`CLICK_SLOT`），`GET …/pending` 带着 `since` 让每个窗口都能领到未结算的那一次，只有 `POST …/ack` 且 `ok: true`（即真的 `openSession` 成功）才 `settleClick()`；失败的 ack 保留点击给下一个窗口，90 秒无人结算则自动过期。
+- `uiWorkspace.openSession()` 是**同步一次性**的，目标会话还没进页面会话列表时会抛 `sessions.retain: unknown session <id>`（点通知把窗口拉到前台时列表常还在加载）。必须走 `openSessionWithRetry()`（4 秒内每 250 毫秒重试，只重试这一类错误），不要裸调 `openSession`。
 
 宿主半改了要重新启用插件才生效；页面半是浏览器直接从磁盘读的，**刷新页面**就生效。
 

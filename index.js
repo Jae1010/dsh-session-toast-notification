@@ -71,6 +71,20 @@ const PENDING_WATCH_GRACE_MS = 1_000
  * would otherwise keep answering with its own (older) code.
  */
 const ROUTE_SLOT = Symbol.for('dsh-session-toast.handler')
+/**
+ * Process-wide slot holding the click that has landed but is not settled yet.
+ *
+ * The hand-off file has a single consumer, so two open pages (the desktop
+ * window plus a browser tab, or a stale page left over from an earlier
+ * reload) used to race for it: whichever polled first ate the click, and when
+ * that one happened to be a window the user was not looking at, the visible
+ * window never moved and the click was gone. Keeping the click here instead
+ * lets every page see it until one of them reports it actually opened the
+ * session.
+ */
+const CLICK_SLOT = Symbol.for('dsh-session-toast.click')
+/** A click nobody settles is dropped after this long, so stale ones cannot fire later. */
+const CLICK_TTL_MS = 90_000
 /** Buttons a toast can carry; anything else in the pending file is ignored. */
 const PENDING_ACTIONS = new Set(['allow', 'allow-session', 'deny', 'answer'])
 
@@ -1548,6 +1562,10 @@ function createClickHandler(bridge) {
 
       if (url.startsWith(`${ROUTE}/ack`)) {
         const text = await readBody(req, 400)
+        const acked = parseJson(text)
+        // Only a page that really opened the session takes the click out of
+        // circulation; a failed attempt leaves it for another window.
+        if (acked && acked.ok === true) settleClick()
         report(`ack ${text || '(empty)'}`)
         res.statusCode = 204
         res.end()
@@ -1568,13 +1586,14 @@ function createClickHandler(bridge) {
         return
       }
 
-      const wait = Math.min(PENDING_WAIT_MAX_MS, Math.max(0, Number(new URL(url, 'http://127.0.0.1').searchParams.get('wait')) || 0))
-      const pending = await waitForPending(wait, res)
+      const query = new URL(url, 'http://127.0.0.1').searchParams
+      const wait = Math.min(PENDING_WAIT_MAX_MS, Math.max(0, Number(query.get('wait')) || 0))
+      const pending = await waitForPending(wait, res, Number(query.get('since')) || 0)
       const empty = !pending.sessionId && !pending.action && !pending.call
       // A held request that found nothing is the normal case; logging it every
       // few seconds would bury the clicks that did land.
       if (!empty || !wait) {
-        report(`pending read session=${pending.sessionId || 'none'} action=${pending.action || '-'} site=${req.headers?.['sec-fetch-site'] || '-'} origin=${req.headers?.origin || '-'}`)
+        report(`pending read session=${pending.sessionId || 'none'} action=${pending.action || '-'} click=${pending.click || '-'} site=${req.headers?.['sec-fetch-site'] || '-'} origin=${req.headers?.origin || '-'}`)
       }
       sendJson(res, 200, {
         sessionId: pending.sessionId || null,
@@ -1582,6 +1601,7 @@ function createClickHandler(bridge) {
         call: pending.call || null,
         index: Number(pending.index || 0),
         step: Number(pending.step || 0),
+        click: Number(pending.click || 0),
       })
     } catch (error) {
       report(`route error ${describeError(error)}`)
@@ -1627,9 +1647,17 @@ function readBody(req, limit = 400) {
  * Wait up to `wait` ms for a click to land in the hand-off file. `wait: 0`
  * answers immediately, which is what a plain `GET …/pending` has always done.
  */
-async function waitForPending(wait, res) {
+async function waitForPending(wait, res, since) {
   const immediate = await takePending()
-  if (immediate.sessionId || immediate.action || immediate.call) return immediate
+  if (immediate.sessionId || immediate.action || immediate.call) {
+    // Publish before answering: a second window must be able to pick the same
+    // click up while this one is still switching conversation.
+    return { ...immediate, click: publishClick(immediate) }
+  }
+  // Another page may have picked the click up while this one was between
+  // polls; it lives in the shared slot, not in the file.
+  const shared = sharedClick(since)
+  if (shared) return shared
   if (!wait) return immediate
 
   // The click handler drops one file, so watching that directory beats
@@ -1647,7 +1675,9 @@ async function waitForPending(wait, res) {
       if (watcher) await watcher.once(left + grace)
       else await delay(Math.min(PENDING_WAIT_POLL_MS, Math.max(1, left)))
       const next = await takePending()
-      if (next.sessionId || next.action || next.call) return next
+      if (next.sessionId || next.action || next.call) return { ...next, click: publishClick(next) }
+      const published = sharedClick(since)
+      if (published) return published
       // A write we could not parse yet (the handler may still be flushing):
       // keep looking for a moment, then give the wait back to the page.
       if (watcher?.fired) {
@@ -1659,6 +1689,47 @@ async function waitForPending(wait, res) {
   } finally {
     watcher?.dispose()
   }
+}
+
+/** The process-wide click slot, created on first use. */
+function clickSlot() {
+  const state = (globalThis[CLICK_SLOT] ||= { nextId: 1, id: 0, at: 0, pending: undefined })
+  return state
+}
+
+/**
+ * Remember a click so every open page can act on it. The file has one
+ * consumer, but several windows can be listening; without this the first
+ * window to poll swallowed the click even when it was not the one on screen.
+ */
+function publishClick(pending) {
+  const slot = clickSlot()
+  slot.id = slot.nextId++
+  slot.at = Date.now()
+  slot.pending = pending
+  return slot.id
+}
+
+/** Is there an unsettled click newer than what this page has already seen? */
+function sharedClick(since) {
+  const slot = clickSlot()
+  if (!slot.pending || !slot.id) return undefined
+  if (Date.now() - slot.at > CLICK_TTL_MS) {
+    slot.pending = undefined
+    return undefined
+  }
+  const seen = Number(since)
+  // A page that never reports what it saw must not be handed the same click
+  // over and over, so it only gets one when the file produced it this turn.
+  if (Number.isFinite(seen) && slot.id <= seen) return undefined
+  return { ...slot.pending, click: slot.id }
+}
+
+/** One page opened the session: nobody else needs to. */
+function settleClick() {
+  const slot = clickSlot()
+  slot.pending = undefined
+  slot.at = 0
 }
 
 /**

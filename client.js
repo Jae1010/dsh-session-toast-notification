@@ -510,13 +510,54 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------------
     // Click a toast -> open that session
     // ---------------------------------------------------------------------
+    //
+    // `uiWorkspace.openSession()` is a synchronous one-shot: it calls
+    // `sessions.retain(target, { source: 'mainView' })` and throws
+    // `sessions.retain: unknown session <id>` when the target is not in the
+    // conversation list the page has loaded yet. That list arrives over the
+    // websocket, so right after the window comes forward from a click it can
+    // still be loading, or the clicked session may sit in another workspace
+    // whose group is collapsed. A single call therefore either switched
+    // nothing or landed on whatever was selected before. Retrying over a
+    // couple of seconds covers the load window; the caller only acks success
+    // once a call stopped throwing.
+
+    var OPEN_RETRY_MS = 250
+    var OPEN_GIVE_UP_MS = 4000
+
+    function unknownSession(error) {
+      var text = String((error && error.message) || error || '')
+      return text.indexOf('unknown session') !== -1
+    }
+
+    async function openSessionWithRetry(ctx, sessionId) {
+      var deadline = Date.now() + OPEN_GIVE_UP_MS
+      var lastError
+      while (Date.now() < deadline) {
+        try {
+          await ctx.uiWorkspace.openSession(sessionId)
+          return { ok: true }
+        } catch (error) {
+          lastError = error
+          // Anything except "the page does not know this session yet" is a real
+          // failure and retrying would only delay the same answer.
+          if (!unknownSession(error)) break
+        }
+        await new Promise(function (resolve) { setTimeout(resolve, OPEN_RETRY_MS) })
+      }
+      return { ok: false, error: String((lastError && lastError.message) || lastError || 'open failed') }
+    }
 
     function startClickWatcher(ctx) {
       var stopped = false
       var timer
+      // The host keeps a click alive until some page has actually opened the
+      // session; this remembers how far this page has got so it is not handed
+      // the same click again.
+      var clickCursor = 0
 
       async function poll(base) {
-        const response = await fetch(base + '/pending?wait=' + PENDING_WAIT_MS, {
+        const response = await fetch(base + '/pending?wait=' + PENDING_WAIT_MS + '&since=' + clickCursor, {
           method: 'GET',
           headers: { accept: 'application/json' },
           cache: 'no-store',
@@ -524,15 +565,20 @@ window.__ModuleLoader__.load({
         if (!response.ok) return undefined
         const body = await response.json()
         if (!body || typeof body !== 'object') return ''
+        const click = Number(body.click || 0)
+        if (click > clickCursor) clickCursor = click
         if (body.action && body.call) {
           return {
             action: String(body.action),
             call: String(body.call),
             index: Number(body.index || 0),
             step: Number(body.step || 0),
+            click: click,
           }
         }
-        return typeof body.sessionId === 'string' ? { sessionId: body.sessionId } : ''
+        return typeof body.sessionId === 'string'
+          ? { sessionId: body.sessionId, click: click }
+          : ''
       }
 
       async function takePending() {
@@ -618,12 +664,11 @@ window.__ModuleLoader__.load({
             await decide(hit.base, hit.call, hit.action)
           } else if (hit && hit.sessionId && !stopped) {
             handled = true
-            try {
-              await ctx.uiWorkspace.openSession(hit.sessionId)
-              ack(hit.base, { sessionId: hit.sessionId, ok: true })
-            } catch (error) {
-              ack(hit.base, { sessionId: hit.sessionId, ok: false, error: String(error && error.message || error) })
-              console.warn('[session-toast] openSession failed', error)
+            var opened = await openSessionWithRetry(ctx, hit.sessionId)
+            if (opened.ok) ack(hit.base, { sessionId: hit.sessionId, ok: true })
+            else {
+              ack(hit.base, { sessionId: hit.sessionId, ok: false, error: opened.error })
+              console.warn('[session-toast] openSession failed', opened.error)
             }
           }
         } catch {
@@ -728,7 +773,10 @@ window.__ModuleLoader__.load({
           }
           if (item.clickToOpen && item.sessionId && ctx.uiWorkspace) {
             Promise.resolve()
-              .then(function () { return ctx.uiWorkspace.openSession(item.sessionId) })
+              .then(function () { return openSessionWithRetry(ctx, item.sessionId) })
+              .then(function (outcome) {
+                if (!outcome.ok) console.warn('[session-toast] openSession failed', outcome.error)
+              })
               .catch(function (error) { console.warn('[session-toast] openSession failed', error) })
           }
           try {
