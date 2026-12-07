@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-toast-notification",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "Desktop notifications when a DeepSeek Harness session finishes a turn or asks for an answer: Windows toasts, macOS reminders through the app window, with switches, bundled sounds and custom sounds on the plugin page. macOS support is beta and may misbehave.",
   "icon": "icon.svg",
   "author": "Jae1010",
