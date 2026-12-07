@@ -589,8 +589,9 @@ window.__ModuleLoader__.load({
       // the same click again.
       var clickCursor = 0
 
-      async function poll(base) {
-        const response = await fetch(base + '/pending?wait=' + PENDING_WAIT_MS + '&since=' + clickCursor, {
+      async function poll(base, since) {
+        const cursor = typeof since === 'number' ? since : clickCursor
+        const response = await fetch(base + '/pending?wait=' + PENDING_WAIT_MS + '&since=' + cursor, {
           method: 'GET',
           headers: { accept: 'application/json' },
           cache: 'no-store',
@@ -614,10 +615,10 @@ window.__ModuleLoader__.load({
           : ''
       }
 
-      async function takePending() {
+      async function takePending(since) {
         for (const base of BASES) {
           try {
-            const pending = await poll(base)
+            const pending = await poll(base, since)
             if (pending !== undefined) return Object.assign({ base }, typeof pending === 'string' ? {} : pending)
           } catch {
             // Try the next path.
@@ -681,6 +682,43 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // A click handed to a page that is in the background would switch the
+      // conversation somewhere the user is not looking — that is the "it jumped
+      // to another conversation" report. Give a focused window a moment to take
+      // it first; if none does, handle it here anyway so the click is never
+      // dropped.
+      var FOCUS_GRACE_MS = 800
+      var FOCUS_GRACE_STEP_MS = 100
+
+      function windowFocused() {
+        try {
+          return typeof document.hasFocus !== 'function' || document.hasFocus()
+        } catch {
+          return true
+        }
+      }
+
+      async function waitForFocusedWindow(base, click) {
+        // Re-ask for the click this page already saw: `click - 1` keeps it
+        // visible. Without a usable number, asking from 0 still works because
+        // the host keeps the click until it is settled.
+        var cursor = Number.isFinite(click) && click > 0 ? click - 1 : 0
+        var deadline = Date.now() + FOCUS_GRACE_MS
+        while (Date.now() < deadline) {
+          await new Promise(function (resolve) { setTimeout(resolve, FOCUS_GRACE_STEP_MS) })
+          var pending
+          try {
+            pending = await poll(base, cursor)
+          } catch {
+            return false
+          }
+          // An empty answer means the shared click is gone: another window
+          // claimed it and acknowledged success.
+          if (pending === '') return true
+        }
+        return false
+      }
+
       async function tick() {
         var started = Date.now()
         var handled = false
@@ -696,12 +734,19 @@ window.__ModuleLoader__.load({
             handled = true
             await decide(hit.base, hit.call, hit.action)
           } else if (hit && hit.sessionId && !stopped) {
-            handled = true
-            var opened = await openSessionWithRetry(ctx, hit.sessionId)
-            if (opened.ok) ack(hit.base, { sessionId: hit.sessionId, ok: true })
-            else {
-              ack(hit.base, { sessionId: hit.sessionId, ok: false, error: opened.error })
-              console.warn('[session-toast] openSession failed', opened.error)
+            // Not being on screen is the condition that matters, not whether the
+            // host managed to number the click.
+            var background = !windowFocused()
+            if (background && await waitForFocusedWindow(hit.base, hit.click)) {
+              handled = true
+            } else if (!stopped) {
+              handled = true
+              var opened = await openSessionWithRetry(ctx, hit.sessionId)
+              if (opened.ok) ack(hit.base, { sessionId: hit.sessionId, ok: true })
+              else {
+                ack(hit.base, { sessionId: hit.sessionId, ok: false, error: opened.error })
+                console.warn('[session-toast] openSession failed', opened.error)
+              }
             }
           }
         } catch {
