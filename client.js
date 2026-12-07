@@ -565,11 +565,17 @@ window.__ModuleLoader__.load({
         if (!ctx.sessions || typeof ctx.sessions.retainInfo !== 'function') return undefined
         var info = ctx.sessions.retainInfo(sessionId)
         if (!info) return undefined
-        var snapshot = typeof info.source?.getSnapshot === 'function'
-          ? info.source.getSnapshot()
-          : info.published
-        var held = snapshot && snapshot.retainedBy ? Number(snapshot.retainedBy.mainView || 0) : 0
-        return held > 0
+        // `retainInfo()` hands back the retention observer itself
+        // (`{ getSnapshot, subscribe }`); older shapes wrapped it in `.source`.
+        var observer = typeof info.getSnapshot === 'function' ? info : info.source
+        var snapshot = typeof observer?.getSnapshot === 'function'
+          ? observer.getSnapshot()
+          : (info.published && typeof info.published === 'object' ? info.published : undefined)
+        // A missing shape is not evidence that the switch failed: report it as
+        // unknown so the click still counts as done. Only a snapshot that says
+        // "this session holds no main view" is a real miss.
+        if (!snapshot || typeof snapshot !== 'object' || !snapshot.retainedBy) return undefined
+        return Number(snapshot.retainedBy.mainView || 0) > 0
       } catch {
         return undefined
       }
