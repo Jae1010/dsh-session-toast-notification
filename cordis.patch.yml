@@ -55,5 +55,4 @@
         # osascript and is reminder-only - macOS notices never carry buttons.
         # It stays a config key so tests can exercise the macOS path elsewhere.
         # platform: darwin
-        # TEMPORARY: verifying the click hand-off against the live page.
-        debug: true
+        debug: false
