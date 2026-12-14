@@ -59,7 +59,12 @@ window.__ModuleLoader__.load({
     var h = React ? React.createElement : null
 
     exports.name = 'dsh-session-toast-notification-client'
-    exports.inject = ['slots', 'uiWorkspace', 'sessions']
+    // Cordis treats `inject` as a hard dependency: one service that is missing
+    // in some host build keeps the whole page half from applying (the panel and
+    // the settings page simply never appear). Only `slots` is needed to mount;
+    // `uiWorkspace` and `sessions` are read through `ctx` where they are used and
+    // degrade to "the click did not open" when absent.
+    exports.inject = ['slots']
 
     exports.apply = function apply(ctx) {
       // Read the language once more here: the service exists by now even if the
@@ -531,11 +536,17 @@ window.__ModuleLoader__.load({
     }
 
     async function openSessionWithRetry(ctx, sessionId) {
+      // Soft read: the service is no longer a hard inject (a missing one used to
+      // freeze the whole page half), so it can genuinely be absent.
+      var workspace = ctx.get ? ctx.get('uiWorkspace') : ctx.uiWorkspace
+      if (!workspace || typeof workspace.openSession !== 'function') {
+        return { ok: false, error: 'uiWorkspace is not available' }
+      }
       var deadline = Date.now() + OPEN_GIVE_UP_MS
       var lastError
       while (Date.now() < deadline) {
         try {
-          await ctx.uiWorkspace.openSession(sessionId)
+          await workspace.openSession(sessionId)
           // `openSession` returns nothing even when it did nothing useful, so
           // ask the session service whether the workspace really holds this
           // session as its main view. Without this check a half-applied switch
