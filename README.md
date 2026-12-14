@@ -4,7 +4,7 @@
 
 [![npm version](https://img.shields.io/npm/v/dsh-session-toast-notification)](https://www.npmjs.com/package/dsh-session-toast-notification)
 [![GitHub stars](https://img.shields.io/github/stars/Jae1010/dsh-session-toast-notification?style=social)](https://github.com/Jae1010/dsh-session-toast-notification)
-[![license](https://img.shields.io/npm/l/dsh-session-toast-notification)](LICENSE)
+[![license](https://img.shields.io/github/license/Jae1010/dsh-session-toast-notification)](LICENSE)
 
 **给 [DeepSeek Harness](https://www.deepseek.com/harness/) 用的会话通知插件：跑完一轮、中途提问、等待授权时弹系统通知，并且能直接在通知上答题、审批、跳回会话。**
 
