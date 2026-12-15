@@ -1044,11 +1044,9 @@ window.__ModuleLoader__.load({
             id: 'session-toast',
             order: 90,
             label: function () {
-              // The host rebuilds the settings rows on the locale revision
-              // change before our own subscriber has refreshed COPY, so the
-              // cached table would still say "Popups" in a Chinese UI. Resolve
-              // live from the locale the page is showing right now.
-              return prefersChinese() ? ZH.nav : EN.nav
+              // The user asked for the settings nav to stay Chinese even when
+              // the app is in another language.
+              return ZH.nav
             },
           }, SettingsSection)
         })
