@@ -9,7 +9,7 @@
 
 import { spawn } from 'node:child_process'
 import { existsSync, readFileSync, watch } from 'node:fs'
-import { appendFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -83,6 +83,8 @@ const ROUTE_SLOT = Symbol.for('dsh-session-toast.handler')
  * session.
  */
 const CLICK_SLOT = Symbol.for('dsh-session-toast.click')
+/** Pages currently holding a `GET …/pending` long poll, keyed by per-page id. */
+const WAITER_SLOT = Symbol.for('dsh-session-toast.waiters')
 /** A click nobody settles is dropped after this long, so stale ones cannot fire later. */
 const CLICK_TTL_MS = 90_000
 /** Buttons a toast can carry; anything else in the pending file is ignored. */
@@ -1588,7 +1590,32 @@ function createClickHandler(bridge) {
 
       const query = new URL(url, 'http://127.0.0.1').searchParams
       const wait = Math.min(PENDING_WAIT_MAX_MS, Math.max(0, Number(query.get('wait')) || 0))
-      const pending = await waitForPending(wait, res, Number(query.get('since')) || 0)
+      const pageId = String(query.get('id') || '').slice(0, 80)
+      const focused = query.get('focused') === '1'
+      const settle = query.get('settle') === '1'
+      const waiters = pageWaiters()
+      const startedAt = Date.now()
+      for (const [id, waiter] of waiters) {
+        if (startedAt - waiter.at > 60_000) waiters.delete(id)
+      }
+      if (pageId) waiters.set(pageId, { focused, at: startedAt })
+      let pending
+      try {
+        pending = await waitForPending(wait, res, Number(query.get('since')) || 0, {
+          settle,
+          focusedOthers: () => {
+            let count = 0
+            const now = Date.now()
+            for (const [id, waiter] of waiters) {
+              if (now - waiter.at > 60_000) waiters.delete(id)
+              else if (id !== pageId && waiter.focused) count += 1
+            }
+            return count
+          },
+        })
+      } finally {
+        if (pageId && waiters.get(pageId)?.at === startedAt) waiters.delete(pageId)
+      }
       const empty = !pending.sessionId && !pending.action && !pending.call
       // A held request that found nothing is the normal case; logging it every
       // few seconds would bury the clicks that did land.
@@ -1602,6 +1629,8 @@ function createClickHandler(bridge) {
         index: Number(pending.index || 0),
         step: Number(pending.step || 0),
         click: Number(pending.click || 0),
+        settled: pending.settled === true,
+        focusedOthers: Number(pending.focusedOthers || 0),
       })
     } catch (error) {
       report(`route error ${describeError(error)}`)
@@ -1647,18 +1676,25 @@ function readBody(req, limit = 400) {
  * Wait up to `wait` ms for a click to land in the hand-off file. `wait: 0`
  * answers immediately, which is what a plain `GET …/pending` has always done.
  */
-async function waitForPending(wait, res, since) {
+async function waitForPending(wait, res, since, options = {}) {
+  const settle = options.settle === true
+  const others = () =>
+    typeof options.focusedOthers === 'function'
+      ? Number(options.focusedOthers()) || 0
+      : Number(options.focusedOthers || 0)
+  const mission = (extra = {}) => ({ focusedOthers: others(), ...extra })
   const immediate = await takePending()
   if (immediate.sessionId || immediate.action || immediate.call) {
     // Publish before answering: a second window must be able to pick the same
     // click up while this one is still switching conversation.
-    return { ...immediate, click: publishClick(immediate) }
+    return { ...immediate, click: publishClick(immediate), ...mission() }
   }
   // Another page may have picked the click up while this one was between
   // polls; it lives in the shared slot, not in the file.
   const shared = sharedClick(since)
-  if (shared) return shared
-  if (!wait) return immediate
+  if (shared) return { ...shared, ...mission() }
+  if (settle && clickSettled(since)) return mission({ settled: true })
+  if (!wait) return mission()
 
   // The click handler drops one file, so watching that directory beats
   // re-statting the file: an idle wait burns no CPU instead of ~8 probes a
@@ -1670,31 +1706,102 @@ async function waitForPending(wait, res, since) {
   try {
     while (Date.now() < deadline + grace) {
       // The page closed the request (reload, navigation): stop holding it.
-      if (res?.destroyed) return {}
+      if (res?.destroyed) return mission()
       const left = Math.max(0, deadline - Date.now())
-      if (watcher) await watcher.once(left + grace)
-      else await delay(Math.min(PENDING_WAIT_POLL_MS, Math.max(1, left)))
+      const step = watcher ? left + grace : Math.min(PENDING_WAIT_POLL_MS, Math.max(1, left))
+      await waitForWake(watcher, step)
       const next = await takePending()
-      if (next.sessionId || next.action || next.call) return { ...next, click: publishClick(next) }
+      if (next.sessionId || next.action || next.call) {
+        return { ...next, click: publishClick(next), ...mission() }
+      }
       const published = sharedClick(since)
-      if (published) return published
+      if (published) return { ...published, ...mission() }
+      if (settle && clickSettled(since)) return mission({ settled: true })
       // A write we could not parse yet (the handler may still be flushing):
       // keep looking for a moment, then give the wait back to the page.
       if (watcher?.fired) {
-        if (grace > 0) return {}
+        if (grace > 0) return mission()
         grace = PENDING_WATCH_GRACE_MS
       }
     }
-    return {}
+    return mission()
   } finally {
     watcher?.dispose()
   }
 }
 
+/**
+ * Resolve on the next file event, the next slot change (a click settled, a
+ * stale click dropped, a new click published) or the timeout, whichever comes
+ * first. Waking on the slot change is what lets a page that is giving way to
+ * another window stop the moment that window acknowledges the click.
+ */
+function waitForWake(watcher, ms) {
+  return new Promise((resolve) => {
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      off()
+      resolve()
+    }
+    const timer = setTimeout(finish, Math.max(1, ms))
+    timer.unref?.()
+    const off = onSlotChange(finish)
+    if (watcher) watcher.once(ms).then(finish)
+  })
+}
+
 /** The process-wide click slot, created on first use. */
 function clickSlot() {
-  const state = (globalThis[CLICK_SLOT] ||= { nextId: 1, id: 0, at: 0, pending: undefined })
+  const state = (globalThis[CLICK_SLOT] ||= {
+    nextId: 1,
+    id: 0,
+    at: 0,
+    pending: undefined,
+    listeners: new Set(),
+  })
+  if (!state.listeners) state.listeners = new Set()
   return state
+}
+
+/** Wake every request waiting on the slot: a click appeared or went away. */
+function notifySlotChange() {
+  const slot = clickSlot()
+  const listeners = [...slot.listeners]
+  slot.listeners.clear()
+  for (const done of listeners) {
+    try {
+      done()
+    } catch {
+      // A broken waiter must not block the others.
+    }
+  }
+}
+
+/** Subscribe to the next slot change; returns the disposer. */
+function onSlotChange(done) {
+  clickSlot().listeners.add(done)
+  return () => clickSlot().listeners.delete(done)
+}
+
+/** True when the click a page has already seen (`since`) is no longer held. */
+function clickSettled(since) {
+  const slot = clickSlot()
+  const seen = Number(since)
+  if (!slot.id || !Number.isFinite(seen) || seen <= 0) return false
+  return slot.id >= seen && !slot.pending
+}
+
+/**
+ * Pages that are currently holding a `GET …/pending` request. A page that just
+ * received a click asks whether *another* focused page is waiting on it: only
+ * then is it worth giving that page a moment before switching a conversation in
+ * a window the user is not looking at.
+ */
+function pageWaiters() {
+  return (globalThis[WAITER_SLOT] ||= new Map())
 }
 
 /**
@@ -1707,6 +1814,7 @@ function publishClick(pending) {
   slot.id = slot.nextId++
   slot.at = Date.now()
   slot.pending = pending
+  notifySlotChange()
   return slot.id
 }
 
@@ -1716,6 +1824,8 @@ function sharedClick(since) {
   if (!slot.pending || !slot.id) return undefined
   if (Date.now() - slot.at > CLICK_TTL_MS) {
     slot.pending = undefined
+    slot.at = 0
+    notifySlotChange()
     return undefined
   }
   const seen = Number(since)
@@ -1730,6 +1840,7 @@ function settleClick() {
   const slot = clickSlot()
   slot.pending = undefined
   slot.at = 0
+  notifySlotChange()
 }
 
 /**
@@ -1829,10 +1940,47 @@ function parseClickUrl(text) {
 }
 
 async function takePending() {
+  // Claim the file with a rename before reading it: two requests that both
+  // read and then delete would parse the same click twice and publish it as two
+  // different click ids, so a single toast could switch twice.
+  const claim = `${PENDING_FILE}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.claim`
+  let raw
   try {
-    const raw = await readFile(PENDING_FILE, 'utf8')
-    await rm(PENDING_FILE, { force: true })
-    const text = raw.trim()
+    await rename(PENDING_FILE, claim)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return {}
+    // Windows can briefly refuse the rename while the writer is still closing;
+    // retry a few times before falling back to the old read-then-delete.
+    let moved = false
+    for (let i = 0; i < 4 && !moved; i += 1) {
+      await delay(15)
+      try {
+        await rename(PENDING_FILE, claim)
+        moved = true
+      } catch (again) {
+        if (again?.code === 'ENOENT') return {}
+      }
+    }
+    if (!moved) {
+      try {
+        raw = await readFile(PENDING_FILE, 'utf8')
+        await rm(PENDING_FILE, { force: true })
+      } catch {
+        return {}
+      }
+    }
+  }
+  if (raw === undefined) {
+    try {
+      raw = await readFile(claim, 'utf8')
+    } catch {
+      raw = ''
+    } finally {
+      await rm(claim, { force: true }).catch(() => {})
+    }
+  }
+  try {
+    const text = String(raw).trim()
     if (!text) return {}
     // launch.vbs writes the raw protocol URL; parsing it here keeps the
     // handler's work to a single file write.

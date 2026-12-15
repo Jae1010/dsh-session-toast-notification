@@ -28,6 +28,10 @@ window.__ModuleLoader__.load({
     // treats as a reason to back off rather than spin.
     var PENDING_WAIT_MS = 20000
     var PENDING_RETRY_MS = 800
+    // One id per page (window or tab). The host counts *other* focused pages
+    // holding a pending poll for the same click, so a background page only
+    // gives way when there is really somebody to give way to.
+    var PAGE_ID = Math.random().toString(36).slice(2, 10) + Date.now().toString(36)
     // Turning a quiet window on writes this window, so the switch alone is
     // enough; the pickers only ever refine it.
     var QUIET_DEFAULT_FROM = '22:00'
@@ -528,11 +532,41 @@ window.__ModuleLoader__.load({
     // once a call stopped throwing.
 
     var OPEN_RETRY_MS = 250
-    var OPEN_GIVE_UP_MS = 4000
+    var OPEN_GIVE_UP_MS = 6000
 
     function unknownSession(error) {
       var text = String((error && error.message) || error || '')
       return text.indexOf('unknown session') !== -1
+    }
+
+    /**
+     * Wait for the session list to change, or for `ms` to pass. `openSession`
+     * only knows sessions already in the page's list, so waking on the list
+     * update beats waiting out the retry timer after a reload.
+     */
+    function waitForSessionList(ctx, ms) {
+      return new Promise(function (resolve) {
+        var done = false
+        var timer = null
+        var off = null
+        function finish() {
+          if (done) return
+          done = true
+          clearTimeout(timer)
+          if (typeof off === 'function') {
+            try { off() } catch {}
+          }
+          resolve()
+        }
+        try {
+          var sessions = (ctx && ctx.sessions) || (ctx && ctx.get ? ctx.get('sessions') : undefined)
+          var list = sessions && sessions.list
+          if (list && typeof list.subscribe === 'function') off = list.subscribe(finish)
+        } catch {
+          // The timer below still works as a retry clock.
+        }
+        timer = setTimeout(finish, Math.max(1, ms))
+      })
     }
 
     async function openSessionWithRetry(ctx, sessionId) {
@@ -562,7 +596,7 @@ window.__ModuleLoader__.load({
           // failure and retrying would only delay the same answer.
           if (!unknownSession(error)) break
         }
-        await new Promise(function (resolve) { setTimeout(resolve, OPEN_RETRY_MS) })
+        await waitForSessionList(ctx, OPEN_RETRY_MS)
       }
       return { ok: false, error: String((lastError && lastError.message) || lastError || 'open failed') }
     }
@@ -600,18 +634,29 @@ window.__ModuleLoader__.load({
       // the same click again.
       var clickCursor = 0
 
-      async function poll(base, since) {
+      async function poll(base, since, options) {
+        var opts = options || {}
         const cursor = typeof since === 'number' ? since : clickCursor
-        const response = await fetch(base + '/pending?wait=' + PENDING_WAIT_MS + '&since=' + cursor, {
+        const wait = typeof opts.wait === 'number' ? opts.wait : PENDING_WAIT_MS
+        const url = base + '/pending?wait=' + wait + '&since=' + cursor +
+          '&id=' + encodeURIComponent(PAGE_ID) +
+          '&focused=' + (windowFocused() ? '1' : '0') +
+          (opts.settle ? '&settle=1' : '')
+        const request = {
           method: 'GET',
           headers: { accept: 'application/json' },
           cache: 'no-store',
-        })
+        }
+        if (opts.signal) request.signal = opts.signal
+        const response = await fetch(url, request)
         if (!response.ok) return undefined
         const body = await response.json()
-        if (!body || typeof body !== 'object') return ''
+        if (!body || typeof body !== 'object') {
+          return { settled: false, focusedOthers: 0 }
+        }
         const click = Number(body.click || 0)
-        if (click > clickCursor) clickCursor = click
+        if (opts.track !== false && click > clickCursor) clickCursor = click
+        const others = Number(body.focusedOthers || 0)
         if (body.action && body.call) {
           return {
             action: String(body.action),
@@ -619,18 +664,20 @@ window.__ModuleLoader__.load({
             index: Number(body.index || 0),
             step: Number(body.step || 0),
             click: click,
+            focusedOthers: others,
           }
         }
-        return typeof body.sessionId === 'string'
-          ? { sessionId: body.sessionId, click: click }
-          : ''
+        if (typeof body.sessionId === 'string') {
+          return { sessionId: body.sessionId, click: click, focusedOthers: others }
+        }
+        return { settled: body.settled === true, focusedOthers: others }
       }
 
       async function takePending(since) {
         for (const base of BASES) {
           try {
             const pending = await poll(base, since)
-            if (pending !== undefined) return Object.assign({ base }, typeof pending === 'string' ? {} : pending)
+            if (pending !== undefined) return Object.assign({ base }, pending)
           } catch {
             // Try the next path.
           }
@@ -696,10 +743,12 @@ window.__ModuleLoader__.load({
       // A click handed to a page that is in the background would switch the
       // conversation somewhere the user is not looking — that is the "it jumped
       // to another conversation" report. Give a focused window a moment to take
-      // it first; if none does, handle it here anyway so the click is never
-      // dropped.
-      var FOCUS_GRACE_MS = 800
-      var FOCUS_GRACE_STEP_MS = 100
+      // it first, but only when the host says another focused page is actually
+      // waiting on this click: a single minimized window has nobody to wait for
+      // and switches at once. The wait is event driven (the host answers the
+      // moment the click is settled, and regaining focus ends it too), so no
+      // throttled timer can stretch it while the page is hidden.
+      var FOCUS_GRACE_MS = 1200
 
       function windowFocused() {
         try {
@@ -709,28 +758,75 @@ window.__ModuleLoader__.load({
         }
       }
 
+      function waitForFocus(ms) {
+        return new Promise(function (resolve) {
+          if (windowFocused()) {
+            resolve(true)
+            return
+          }
+          var done = false
+          var timer = null
+          function finish(focused) {
+            if (done) return
+            done = true
+            clearTimeout(timer)
+            if (typeof window.removeEventListener === 'function') window.removeEventListener('focus', onEvent)
+            if (typeof document.removeEventListener === 'function') document.removeEventListener('visibilitychange', onEvent)
+            resolve(focused)
+          }
+          function onEvent() {
+            if (windowFocused()) finish(true)
+          }
+          timer = setTimeout(function () { finish(false) }, Math.max(1, ms))
+          if (typeof window.addEventListener === 'function') window.addEventListener('focus', onEvent)
+          if (typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', onEvent)
+        })
+      }
+
       async function waitForFocusedWindow(base, click) {
-        // Re-ask for the click this page already saw: `click - 1` keeps it
-        // visible. Without a usable number, asking from 0 still works because
-        // the host keeps the click until it is settled.
-        var cursor = Number.isFinite(click) && click > 0 ? click - 1 : 0
+        // Ask about this exact click (`since = click`): the host answers
+        // `settled: true` the moment another page acknowledges it, and holds
+        // the request until the grace deadline otherwise.
+        var cursor = Number.isFinite(click) && click > 0 ? click : 0
         var deadline = Date.now() + FOCUS_GRACE_MS
-        while (Date.now() < deadline) {
-          await new Promise(function (resolve) { setTimeout(resolve, FOCUS_GRACE_STEP_MS) })
-          var pending
-          try {
-            pending = await poll(base, cursor)
-          } catch {
+        while (Date.now() < deadline && !stopped) {
+          if (windowFocused()) return false
+          var left = deadline - Date.now()
+          if (left <= 0) break
+          var controller = typeof AbortController === 'function' ? new AbortController() : null
+          var request = poll(base, cursor, {
+            settle: true,
+            track: false,
+            wait: left,
+            signal: controller ? controller.signal : undefined,
+          }).then(function (pending) { return { pending: pending } }, function () { return {} })
+          var focus = waitForFocus(left).then(function (focused) { return { focused: focused } })
+          var result = await Promise.race([request, focus])
+          if (result.focused) {
+            if (controller) controller.abort()
             return false
           }
-          // An empty answer means the shared click is gone: another window
-          // claimed it and acknowledged success.
-          if (pending === '') return true
+          if (result.pending && result.pending.settled) return true
+          if (result.pending && result.pending.sessionId) return false
         }
         return false
       }
 
+      function scheduleTick() {
+        Promise.resolve().then(tick)
+      }
+
+      function wake() {
+        if (stopped) return
+        clearTimeout(timer)
+        if (!inFlight) scheduleTick()
+      }
+
+      var inFlight = false
+
       async function tick() {
+        if (stopped || inFlight) return
+        inFlight = true
         var started = Date.now()
         var handled = false
         try {
@@ -748,7 +844,8 @@ window.__ModuleLoader__.load({
             // Not being on screen is the condition that matters, not whether the
             // host managed to number the click.
             var background = !windowFocused()
-            if (background && await waitForFocusedWindow(hit.base, hit.click)) {
+            var others = Number(hit.focusedOthers || 0)
+            if (background && others > 0 && await waitForFocusedWindow(hit.base, hit.click)) {
               handled = true
             } else if (!stopped) {
               handled = true
@@ -762,18 +859,29 @@ window.__ModuleLoader__.load({
           }
         } catch {
           // The host may be restarting; the next tick retries.
+        } finally {
+          inFlight = false
         }
         if (stopped) return
-        // A served long poll comes back at its deadline, so waiting again is
-        // free. A fast empty answer means an older host (or one that is
-        // restarting), which must not turn into a spin.
+        // A served long poll comes back at its deadline, so chaining the next
+        // one through a microtask keeps a request always outstanding — a hidden
+        // page cannot be left waiting for a throttled timer (~1 s, and up to a
+        // minute after a few minutes hidden). A fast empty answer (an older
+        // host, or one that is restarting) still needs a real timer backoff.
         var elapsed = Date.now() - started
-        timer = setTimeout(tick, handled || elapsed > PENDING_RETRY_MS ? 0 : PENDING_RETRY_MS)
+        if (handled || elapsed > PENDING_RETRY_MS) scheduleTick()
+        else timer = setTimeout(tick, PENDING_RETRY_MS)
       }
 
+      if (typeof window.addEventListener === 'function') {
+        window.addEventListener('focus', wake)
+        if (typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', wake)
+      }
       ctx.effect(() => () => {
         stopped = true
         clearTimeout(timer)
+        if (typeof window.removeEventListener === 'function') window.removeEventListener('focus', wake)
+        if (typeof document.removeEventListener === 'function') document.removeEventListener('visibilitychange', wake)
       })
 
       void tick()
