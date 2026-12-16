@@ -25,7 +25,7 @@ From a market index source (Plugins → Discover → index sources), add either 
 
 ```
 https://cdn.jsdelivr.net/gh/Jae1010/dsh-session-toast-notification@main/market/index-git.json   # straight from GitHub, no npm package needed
-https://cdn.jsdelivr.net/gh/Jae1010/dsh-session-toast-notification@main/market/index.json       # from npm (once published)
+https://cdn.jsdelivr.net/gh/Jae1010/dsh-session-toast-notification@main/market/index.json       # from npm
 ```
 
 ## What a notification looks like

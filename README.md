@@ -42,7 +42,7 @@ dsh plugin --profile web update dsh-session-toast-notification@latest
 
 ```
 https://cdn.jsdelivr.net/gh/Jae1010/dsh-session-toast-notification@main/market/index-git.json   # 从 GitHub 源码装，不依赖 npm
-https://cdn.jsdelivr.net/gh/Jae1010/dsh-session-toast-notification@main/market/index.json       # 从 npm 装（包发布后可用）
+https://cdn.jsdelivr.net/gh/Jae1010/dsh-session-toast-notification@main/market/index.json       # 从 npm 装
 ```
 
 （jsDelivr 打不开时可以换成 `https://raw.githubusercontent.com/Jae1010/dsh-session-toast-notification/main/market/index-git.json`。）
