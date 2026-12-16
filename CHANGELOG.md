@@ -2,6 +2,13 @@
 
 对外版本从 **1.0.0** 开始，之后按语义化版本递增：修问题升修订号（1.0.1），加功能升次版本号（1.1.0）。
 
+## 1.1.11 — 要求 DSH 0.3.0-rc.2 起
+
+- **兼容性**：最低要求从 DSH 0.2.2-rc.5 提高到 **0.3.0-rc.2**；`engines.dsh` 与 `dsh.compatibility.dshReleases` 同步更新，更早的 DSH 版本不再兼容，安装时会按版本要求拒绝。
+- **文档**：README 删除面向开发者的「开发」一节；中英文 README 与 `docs/compatibility.md` 的 DSH 兼容性说明改为 0.3.0-rc.2 及以上支持、更早版本不兼容。
+- **说明**：插件运行代码与 1.1.10 相同。
+- **测**：静态检查与四个行为 harness 全部通过。
+
 ## 1.1.10 — npm 自动发布验证
 
 - **发布**：npm 上的 1.1.9 是首次手工发布；Trusted Publisher 已配置为本仓库的 `.github/workflows/release.yml`。这个版本用来验证推 `v*` tag 后由 GitHub Actions 通过 OIDC 自动发布，不再需要本地 2FA 或 npm token。

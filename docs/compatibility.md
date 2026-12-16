@@ -1,15 +1,15 @@
 # 兼容性
 
-这个插件靠 DeepSeek Harness 的公开插件接口工作，没有打进宿主内部。接口一改就可能失效，所以这里记清楚「靠哪些接口」「在哪些版本上验证过」。
+这个插件靠 DeepSeek Harness 的公开插件接口工作，没有打进宿主内部。接口一改就可能失效，所以这里记清楚「靠哪些接口」「支持哪些 DSH 版本」。
 
 ## DSH 版本
 
 | DSH 版本 | 状态 | 说明 |
 | --- | --- | --- |
-| 0.2.2-rc.5 | ✅ 完整验证 | 开发与全部测试都在这个版本上做的：四个 harness 全绿，提问/授权/完成三类通知与「从通知直接答题」都在真机上跑通过。 |
-| 0.2.2-rc.5 之前 | ⚠️ 未验证 | 插件用到的 `session/event` 审计事件（`approval/asked`、`tool/call`）与 `plugins.bundle.config` 槽位在更早的 rc 上是否齐全没有确认过，装之前请先看本文件末尾的「怎么自己验一遍」。 |
+| 0.3.0-rc.2 | ✅ 支持 | 当前最低支持版本；静态检查与四个行为测试（harness）在当前环境全绿。 |
+| 0.3.0-rc.2 之前 | ❌ 不兼容 | 不再支持；安装时会按 `engines.dsh` 拒绝。 |
 
-`package.json` 里声明了 `engines.dsh = ">=0.2.2-rc.5"` 与 `dsh.compatibility.dshReleases`，安装时会按这个校验。
+`package.json` 里声明了 `engines.dsh = ">=0.3.0-rc.2"` 与 `dsh.compatibility.dshReleases`，安装时会按这个校验；更早的 DSH 版本会被拒绝。
 
 ## 用到的宿主接口
 

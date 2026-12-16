@@ -14,7 +14,7 @@
 
 ## 安装 / 更新
 
-要求 DSH 0.2.2-rc.5 及以上（`package.json` 的 `engines.dsh` 会在安装时校验）；Windows 10/11 功能完整，macOS 为 beta（见下面「macOS」一节）。
+要求 DSH 0.3.0-rc.2 及以上（`package.json` 的 `engines.dsh` 会在安装时校验）；更早的 DSH 版本不兼容。Windows 10/11 功能完整，macOS 为 beta（见下面「macOS」一节）。
 
 ### 在 DSH 里装
 
@@ -248,7 +248,7 @@ macOS 上用的是另一条链路，因为普通进程没法像 Windows 那样�
 
 ## 资源占用
 
-在一台 Windows 11 机器上实测（DSH 0.2.2-rc.5，32 GB 内存）。结论先说：**闲置时基本不占资源，干活时每弹一次通知会短暂出现一个 PowerShell 进程。**
+在一台 Windows 11 机器上实测（32 GB 内存）。结论先说：**闲置时基本不占资源，干活时每弹一次通知会短暂出现一个 PowerShell 进程。**
 
 | 位置 | 内容 | 实测 |
 | --- | --- | --- |
@@ -287,20 +287,11 @@ macOS 上用的是另一条链路，因为普通进程没法像 Windows 那样�
 
 ## 兼容性
 
-插件用到的宿主接口、各 DSH 版本的验证状态、平台能力差异，以及「换一个新版本之后怎么自己验一遍」，都写在 [docs/compatibility.md](docs/compatibility.md)。摘要：
+插件用到的宿主接口、各 DSH 版本的兼容状态、平台能力差异，以及「换一个新版本之后怎么自己验一遍」，都写在 [docs/compatibility.md](docs/compatibility.md)。摘要：
 
-- **DSH 0.2.2-rc.5**：完整验证（四个测试脚本全绿，三类通知与「从通知直接答题」都在真机上跑通）
-- 更早的 rc：未验证
+- **DSH 0.3.0-rc.2 及以上**：支持（当前最低版本；静态检查与四个行为测试全绿）
+- **更早的 DSH 版本**：不兼容
 - **Windows 10/11**：完整能力；**macOS 14+**：beta，只做简单提醒（没有按钮、没有任务栏闪烁）；**Linux**：未实现
-
-## 开发
-
-```sh
-npm run check      # 清单、语法、locale、PowerShell 纯 ASCII、内置音效、市场索引版本
-node scripts/release.mjs patch   # 升版本 + 同步 market/index.json
-```
-
-仓库结构、不能改的运行时标识、Toast XML 的元素顺序、为什么通知不能靠 waterfall、怎么发版——都在 [AGENTS.md](AGENTS.md)。行为测试（`_test/` 下的四个 harness）需要本机的 DSH 与 Windows，不进仓库。
 
 ## 喜欢它？
 

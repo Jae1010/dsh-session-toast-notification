@@ -12,7 +12,7 @@ With several sessions running in parallel, the notification carries the session 
 
 ## Install / update
 
-Needs DSH 0.2.2-rc.5 or later (`engines.dsh` is checked at install time). Windows 10/11 is fully supported; macOS is beta (see below).
+Needs DSH 0.3.0-rc.2 or later (`engines.dsh` is checked at install time); earlier DSH versions are not compatible. Windows 10/11 is fully supported; macOS is beta (see below).
 
 ```sh
 dsh plugin --profile web add dsh-session-toast-notification
@@ -78,11 +78,12 @@ Two entries, same switches: the plugin page (full write-up) and **Settings → P
 
 ## Platforms and compatibility
 
+- **DSH 0.3.0-rc.2 and later**: supported; earlier DSH versions are not compatible.
 - **Windows 10/11**: full capability — WinRT toast with buttons, MCI playback with volume, `FlashWindowEx`, `dsh-session-toast:` protocol callbacks.
 - **macOS 14+ (beta)**: reminders only — notifications come from the page via the Web Notifications API (falling back to `osascript`), sounds via `afplay`. No buttons, no taskbar blink. Written but never verified on a real Mac; expect rough edges.
 - **Linux**: not implemented.
 
-Interface-by-interface compatibility, the verification status per DSH release, and a five-step self-check are in [docs/compatibility.md](docs/compatibility.md).
+Interface-by-interface compatibility, the supported DSH releases, and a five-step self-check are in [docs/compatibility.md](docs/compatibility.md).
 
 ## License
 
