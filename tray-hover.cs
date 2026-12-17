@@ -273,7 +273,8 @@ namespace DshTrayHover
             string family = "Microsoft YaHei UI";
             try { using (FontFamily probe = new FontFamily(family)) { } }
             catch { family = SystemFonts.MessageBoxFont.Name; }
-            titleFont = new Font(family, 10.5f, FontStyle.Bold, GraphicsUnit.Point);
+            // Same regular weight as the toast headline, never bold.
+            titleFont = new Font(family, 10.5f, FontStyle.Regular, GraphicsUnit.Point);
             footerFont = new Font(family, 9.5f, FontStyle.Regular, GraphicsUnit.Point);
             EnsureToneSheet();
         }
@@ -725,7 +726,7 @@ namespace DshTrayHover
             rowH = S(40f);
             footerH = S(38f);
             visibleRows = Math.Min(items.Count, MaxVisibleRows);
-            cardW = S(300f);
+            cardW = S(260f);
             listTop = pad;
             listH = visibleRows * rowH;
             footerTop = listTop + listH;
