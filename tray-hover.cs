@@ -151,6 +151,7 @@ namespace DshTrayHover
         string labelDismiss = "Dismiss for now";
         string labelUntitled = "Untitled session";
         string trayName = "DeepSeek Harness";
+        string trayIconPath = "";
         int focusPid = 0;
 
         bool shown = false;
@@ -158,6 +159,7 @@ namespace DshTrayHover
         bool themeDark = false;
         BlinkOverlayForm blinkForm = null;
         bool blinkOn = false;
+        string lastBlinkError = "";
         int topIndex = 0;
         int hoverRow = -1;
         bool hoverFooter = false;
@@ -332,6 +334,7 @@ namespace DshTrayHover
                 labelDismiss = MapString(labels, "dismiss", labelDismiss);
                 labelUntitled = MapString(labels, "untitled", labelUntitled);
                 trayName = MapString(labels, "trayName", trayName);
+                trayIconPath = MapString(labels, "trayIcon", trayIconPath);
                 int parsedPid;
                 if (int.TryParse(MapString(labels, "focusPid", ""), out parsedPid) && parsedPid > 0) focusPid = parsedPid;
             }
@@ -723,38 +726,42 @@ namespace DshTrayHover
                     HideBlink();
                     return;
                 }
-                if (blinkForm == null) blinkForm = new BlinkOverlayForm();
+                if (blinkForm == null) blinkForm = new BlinkOverlayForm(trayIconPath);
                 int baseSize = Math.Min(iconScreen.Width, iconScreen.Height);
                 if (baseSize <= 0)
                 {
                     HideBlink();
                     return;
                 }
-                int ringDiameter = Math.Max(16, baseSize - S(2f));
-                int stroke = Math.Max(2, (int)Math.Round(2.2f * scale));
-                int badgeRadius = Math.Max(3, (int)Math.Round(3.2f * scale));
-                int badgeOutline = Math.Max(1, (int)Math.Round(1.2f * scale));
-                int pad = Math.Max(Math.Max(4, S(4f)), badgeRadius + badgeOutline + 1);
-                int side = ringDiameter + pad * 2;
+                // The real tray glyph is 24 px at 100%; its UIA button is 40x60.
+                // Redraw the same icon at the same spot and tint that copy; no
+                // ring or dot outside the glyph.
+                int iconSide = Math.Max(16, (int)Math.Round(baseSize * 0.6f));
                 int centerX = iconScreen.Left + iconScreen.Width / 2;
                 int centerY = iconScreen.Top + iconScreen.Height / 2;
                 uint phase = (uint)Environment.TickCount % 1100u;
                 double wave = 0.5 - 0.5 * Math.Cos(2.0 * Math.PI * phase / 1100.0);
-                int alpha = 24 + (int)Math.Round(wave * 231.0);
-                bool presented = blinkForm.Present(centerX - side / 2, centerY - side / 2, side, ringDiameter, stroke, badgeRadius, badgeOutline, alpha);
+                bool presented = blinkForm.Present(centerX - iconSide / 2, centerY - iconSide / 2, iconSide, wave * 0.92);
                 if (!presented)
                 {
+                    string error = blinkForm.LastError;
                     if (blinkOn)
                     {
+                        blinkForm.HideOverlay();
                         blinkOn = false;
-                        SendDiag("blink failed");
+                    }
+                    if (!blinkOn && error != lastBlinkError)
+                    {
+                        lastBlinkError = error;
+                        SendDiag("blink failed " + error);
                     }
                     return;
                 }
+                lastBlinkError = "";
                 if (!blinkOn)
                 {
                     blinkOn = true;
-                    SendDiag("blink on at " + centerX + "," + centerY + " side=" + side + " ring=" + ringDiameter);
+                    SendDiag("blink on at " + centerX + "," + centerY + " side=" + iconSide + " icon=" + iconSide);
                 }
             }
             catch (Exception ex)
@@ -1111,11 +1118,11 @@ namespace DshTrayHover
         }
     }
 
-    // A click-through, no-activate layered popup drawn over the DSH tray icon.
-    // Electron owns the real tray icon pixels, so the helper adds a pulsing
-    // halo and unread dot on top of it while unhandled notifications remain.
-    // Pixels are premultiplied BGRA and pushed with UpdateLayeredWindow so the
-    // halo has clean antialiased edges on both light and dark taskbars.
+    // A click-through, no-activate layered copy of the DSH tray icon itself.
+    // Electron owns the real tray pixels, so the helper redraws the same icon
+    // asset in the same spot and tints that copy orange-red while unhandled
+    // notifications remain. No ring or dot is drawn outside the glyph.
+    // Pixels are premultiplied BGRA pushed with UpdateLayeredWindow.
     class BlinkOverlayForm : Form
     {
         const int WS_EX_TOPMOST = 0x00000008;
@@ -1182,19 +1189,23 @@ namespace DshTrayHover
         [DllImport("gdi32.dll")]
         static extern bool DeleteObject(IntPtr obj);
 
+        readonly string iconPath;
+        int[] iconPixels;
+        int iconLoadedSide;
+        int[] framePixels;
         IntPtr memDc = IntPtr.Zero;
         IntPtr hBitmap = IntPtr.Zero;
         IntPtr oldBitmap = IntPtr.Zero;
         IntPtr pixels = IntPtr.Zero;
-        int builtSide = 0;
-        int builtRing = 0;
-        int builtStroke = 0;
-        int builtBadge = 0;
-        int builtOutline = 0;
+        int bitmapSide;
         bool nativeVisible = false;
+        string lastError = "";
 
-        public BlinkOverlayForm()
+        public string LastError { get { return lastError; } }
+
+        public BlinkOverlayForm(string iconPath)
         {
+            this.iconPath = iconPath ?? "";
             Text = "DSH tray reminder";
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
@@ -1224,15 +1235,109 @@ namespace DshTrayHover
             return value < 0.0 ? 0.0 : (value > 1.0 ? 1.0 : value);
         }
 
-        static void Blend(ref double r, ref double g, ref double b, ref double a, double cr, double cg, double cb, double ca)
+        bool LoadIcon(int side)
         {
-            ca = Clamp01(ca);
-            if (ca <= 0.0) return;
-            double keep = 1.0 - ca;
-            r = cr * ca + r * keep;
-            g = cg * ca + g * keep;
-            b = cb * ca + b * keep;
-            a = ca + a * keep;
+            iconPixels = null;
+            iconLoadedSide = 0;
+            lastError = "";
+            if (side <= 0) { lastError = "bad side"; return false; }
+            if (string.IsNullOrEmpty(iconPath)) { lastError = "icon path missing"; return false; }
+            if (!File.Exists(iconPath)) { lastError = "icon missing"; return false; }
+            Bitmap loaded = null;
+            Bitmap target = null;
+            MemoryStream stream = null;
+            bool ownTarget = false;
+            try
+            {
+                // .NET Framework's Icon.ToBitmap corrupts PNG-compressed ICO
+                // frames (tray.ico ships only PNG frames). Decode the best
+                // matching PNG frame directly so the source pixels are exact.
+                byte[] file = File.ReadAllBytes(iconPath);
+                if (file.Length < 6 || file[0] != 0 || file[1] != 0 || file[2] != 1 || file[3] != 0)
+                {
+                    lastError = "bad ico header";
+                    return false;
+                }
+                int count = BitConverter.ToUInt16(file, 4);
+                int bestOffset = -1;
+                int bestLength = 0;
+                int bestWidth = 0;
+                int bestDiff = int.MaxValue;
+                for (int i = 0; i < count; i++)
+                {
+                    int pos = 6 + i * 16;
+                    if (pos + 16 > file.Length) break;
+                    int w = file[pos] == 0 ? 256 : file[pos];
+                    int h = file[pos + 1] == 0 ? 256 : file[pos + 1];
+                    int len = BitConverter.ToInt32(file, pos + 8);
+                    int off = BitConverter.ToInt32(file, pos + 12);
+                    if (w <= 0 || h <= 0 || len < 24 || off < 0 || off + len > file.Length) continue;
+                    if (file[off] != 0x89 || file[off + 1] != 0x50 || file[off + 2] != 0x4e || file[off + 3] != 0x47) continue;
+                    int diff = Math.Abs(w - side) * 1000 + (w < side ? 500 : 0) + (w != h ? 1 : 0);
+                    if (diff < bestDiff)
+                    {
+                        bestDiff = diff;
+                        bestOffset = off;
+                        bestLength = len;
+                        bestWidth = w;
+                    }
+                }
+                if (bestOffset < 0)
+                {
+                    lastError = "no png frame";
+                    return false;
+                }
+                byte[] png = new byte[bestLength];
+                Buffer.BlockCopy(file, bestOffset, png, 0, bestLength);
+                stream = new MemoryStream(png, false);
+                loaded = new Bitmap(stream);
+                if (loaded.Width <= 0 || loaded.Height <= 0)
+                {
+                    lastError = "icon empty";
+                    return false;
+                }
+                target = loaded;
+                if (loaded.Width != side || loaded.Height != side || loaded.PixelFormat != PixelFormat.Format32bppArgb)
+                {
+                    target = new Bitmap(side, side, PixelFormat.Format32bppArgb);
+                    ownTarget = true;
+                    using (Graphics g = Graphics.FromImage(target))
+                    {
+                        g.Clear(Color.Transparent);
+                        g.CompositingMode = CompositingMode.SourceCopy;
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.SmoothingMode = SmoothingMode.HighQuality;
+                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        g.DrawImage(loaded, new Rectangle(0, 0, side, side));
+                    }
+                }
+                BitmapData data = target.LockBits(new Rectangle(0, 0, side, side), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                try
+                {
+                    int[] raw = new int[side * side];
+                    for (int y = 0; y < side; y++)
+                    {
+                        Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), raw, y * side, side);
+                    }
+                    iconPixels = raw;
+                    iconLoadedSide = side;
+                    return true;
+                }
+                finally { target.UnlockBits(data); }
+            }
+            catch (Exception ex)
+            {
+                lastError = ex.GetType().Name;
+                iconPixels = null;
+                iconLoadedSide = 0;
+                return false;
+            }
+            finally
+            {
+                if (ownTarget && target != null) target.Dispose();
+                if (loaded != null) loaded.Dispose();
+                if (stream != null) stream.Dispose();
+            }
         }
 
         void ReleaseBitmap()
@@ -1253,15 +1358,21 @@ namespace DshTrayHover
                 memDc = IntPtr.Zero;
             }
             pixels = IntPtr.Zero;
-            builtSide = builtRing = builtStroke = builtBadge = builtOutline = 0;
+            framePixels = null;
+            bitmapSide = 0;
         }
 
-        void EnsureBitmap(int side, int ringDiameter, int stroke, int badgeRadius, int badgeOutline)
+        bool EnsureBitmap(int side)
         {
-            if (memDc != IntPtr.Zero && builtSide == side && builtRing == ringDiameter && builtStroke == stroke && builtBadge == badgeRadius && builtOutline == badgeOutline) return;
+            lastError = "";
+            if (memDc != IntPtr.Zero && bitmapSide == side && framePixels != null) return true;
             ReleaseBitmap();
             memDc = CreateCompatibleDC(IntPtr.Zero);
-            if (memDc == IntPtr.Zero) return;
+            if (memDc == IntPtr.Zero)
+            {
+                lastError = "dc unavailable";
+                return false;
+            }
             BITMAPINFO info = new BITMAPINFO();
             info.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(BITMAPINFOHEADER));
             info.bmiHeader.biWidth = side;
@@ -1275,60 +1386,66 @@ namespace DshTrayHover
             {
                 DeleteDC(memDc);
                 memDc = IntPtr.Zero;
-                return;
+                lastError = "dib unavailable";
+                return false;
             }
             oldBitmap = SelectObject(memDc, hBitmap);
             pixels = data;
-
-            int[] buffer = new int[side * side];
-            double cx = side / 2.0;
-            double cy = side / 2.0;
-            double ringR = ringDiameter / 2.0;
-            double halfStroke = stroke / 2.0;
-            double badgeCx = cx + ringR * 0.70710678;
-            double badgeCy = cy - ringR * 0.70710678;
-            double badgeOuter = badgeRadius + badgeOutline;
-            for (int y = 0; y < side; y++)
-            {
-                for (int x = 0; x < side; x++)
-                {
-                    double px = x + 0.5;
-                    double py = y + 0.5;
-                    double r = 0.0, g = 0.0, b = 0.0, a = 0.0;
-                    double dx = px - cx;
-                    double dy = py - cy;
-                    double ringDist = Math.Abs(Math.Sqrt(dx * dx + dy * dy) - ringR);
-                    double ringCoverage = Clamp01(halfStroke + 0.5 - ringDist);
-                    Blend(ref r, ref g, ref b, ref a, 1.0, 0.56, 0.02, ringCoverage);
-
-                    double bdx = px - badgeCx;
-                    double bdy = py - badgeCy;
-                    double badgeDist = Math.Sqrt(bdx * bdx + bdy * bdy);
-                    double outlineCoverage = Clamp01(badgeOuter + 0.5 - badgeDist);
-                    Blend(ref r, ref g, ref b, ref a, 1.0, 1.0, 1.0, outlineCoverage);
-                    double fillCoverage = Clamp01(badgeRadius + 0.5 - badgeDist);
-                    Blend(ref r, ref g, ref b, ref a, 1.0, 0.19, 0.13, fillCoverage);
-
-                    int alpha = (int)Math.Round(Clamp01(a) * 255.0);
-                    int red = (int)Math.Round(Clamp01(r) * 255.0);
-                    int green = (int)Math.Round(Clamp01(g) * 255.0);
-                    int blue = (int)Math.Round(Clamp01(b) * 255.0);
-                    buffer[y * side + x] = (alpha << 24) | (red << 16) | (green << 8) | blue;
-                }
-            }
-            Marshal.Copy(buffer, 0, pixels, buffer.Length);
-            builtSide = side;
-            builtRing = ringDiameter;
-            builtStroke = stroke;
-            builtBadge = badgeRadius;
-            builtOutline = badgeOutline;
+            framePixels = new int[side * side];
+            bitmapSide = side;
+            return true;
         }
 
-        public bool Present(int x, int y, int side, int ringDiameter, int stroke, int badgeRadius, int badgeOutline, int alpha)
+        void RenderPixels(int side, double tint)
         {
-            if (side <= 0 || ringDiameter <= 0) return false;
-            EnsureBitmap(side, ringDiameter, stroke, badgeRadius, badgeOutline);
-            if (memDc == IntPtr.Zero) return false;
+            tint = Clamp01(tint);
+            int count = side * side;
+            for (int i = 0; i < count; i++)
+            {
+                int argb = iconPixels[i];
+                int a = (argb >> 24) & 255;
+                if (a == 0)
+                {
+                    framePixels[i] = 0;
+                    continue;
+                }
+                double r = (argb >> 16) & 255;
+                double g = (argb >> 8) & 255;
+                double b = argb & 255;
+                if (tint > 0.0)
+                {
+                    // Bright pixels (the white tile) become hot orange-red;
+                    // dark pixels (the whale) become deep ember red so the
+                    // original glyph shape stays readable while flashing.
+                    double luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+                    double tr = 94.0 + 161.0 * luma;
+                    double tg = 24.0 + 60.0 * luma;
+                    double tb = 8.0 + 16.0 * luma;
+                    r += (tr - r) * tint;
+                    g += (tg - g) * tint;
+                    b += (tb - b) * tint;
+                }
+                int pr = (int)Math.Round(r * a / 255.0);
+                int pg = (int)Math.Round(g * a / 255.0);
+                int pb = (int)Math.Round(b * a / 255.0);
+                if (pr > 255) pr = 255;
+                if (pg > 255) pg = 255;
+                if (pb > 255) pb = 255;
+                framePixels[i] = (a << 24) | (pr << 16) | (pg << 8) | pb;
+            }
+        }
+
+        public bool Present(int x, int y, int side, double tint)
+        {
+            if (side <= 0) { lastError = "bad side"; return false; }
+            if (iconPixels == null || iconLoadedSide != side)
+            {
+                if (!LoadIcon(side)) return false;
+            }
+            if (!EnsureBitmap(side)) return false;
+            RenderPixels(side, tint);
+            Marshal.Copy(framePixels, 0, pixels, framePixels.Length);
+            lastError = "";
             POINT dst;
             dst.X = x;
             dst.Y = y;
@@ -1341,18 +1458,27 @@ namespace DshTrayHover
             BLENDFUNCTION blend;
             blend.BlendOp = AC_SRC_OVER;
             blend.BlendFlags = 0;
-            blend.SourceConstantAlpha = (byte)Math.Max(0, Math.Min(255, alpha));
+            blend.SourceConstantAlpha = 255;
             blend.AlphaFormat = AC_SRC_ALPHA;
             IntPtr screenDc = GetDC(IntPtr.Zero);
-            if (screenDc == IntPtr.Zero) return false;
+            if (screenDc == IntPtr.Zero)
+            {
+                lastError = "screen dc unavailable";
+                return false;
+            }
             bool updated = UpdateLayeredWindow(Handle, screenDc, ref dst, ref size, memDc, ref src, 0, ref blend, ULW_ALPHA);
             ReleaseDC(IntPtr.Zero, screenDc);
+            if (!updated)
+            {
+                lastError = "update layered window failed";
+                return false;
+            }
             if (updated && !nativeVisible)
             {
                 ShowWindow(Handle, SW_SHOWNOACTIVATE);
                 nativeVisible = true;
             }
-            return updated;
+            return true;
         }
 
         public void HideOverlay()

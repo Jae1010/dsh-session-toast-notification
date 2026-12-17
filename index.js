@@ -22,6 +22,13 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const TOAST_SCRIPT = join(HERE, 'toast.ps1')
 const JUMP_SCRIPT = join(HERE, 'jump.ps1')
 const TRAY_HELPER_SOURCE = join(HERE, 'tray-hover.cs')
+/** Real DSH tray icon, so the helper can redraw and tint that glyph itself. */
+const TRAY_ICON_FILE = (() => {
+  const candidates = [process.env.DSH_SESSION_TOAST_TRAY_ICON]
+  if (process.resourcesPath) candidates.push(join(process.resourcesPath, 'tray.ico'))
+  if (process.execPath) candidates.push(join(dirname(process.execPath), 'resources', 'tray.ico'))
+  return candidates.find((candidate) => candidate && existsSync(candidate)) || ''
+})()
 // A URL handler starts from Explorer, where a console program flashes a black
 // window before it manages to hide itself. wscript is a GUI process, so it can
 // start PowerShell hidden and the click stays silent.
@@ -948,6 +955,7 @@ export function apply(ctx, config) {
         dismiss: strings.dismiss,
         untitled: strings.untitled,
         trayName: process.env.DSH_SESSION_TOAST_TRAY_NAME || 'DeepSeek Harness',
+        trayIcon: TRAY_ICON_FILE,
         focusPid: String(process.ppid || 0),
       },
     }
