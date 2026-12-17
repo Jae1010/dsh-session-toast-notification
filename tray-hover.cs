@@ -847,28 +847,37 @@ namespace DshTrayHover
                 if (blinkForm == null) blinkForm = new BlinkOverlayForm();
                 int coverX = centerX - coverSide / 2;
                 int coverY = centerY - coverSide / 2;
-                if (!blinkCovered || blinkX != coverX || blinkY != coverY || blinkCoverSide != coverSide)
+                bool sameCover = blinkCovered && blinkX == coverX && blinkY == coverY && blinkCoverSide == coverSide;
+                if (blinkCovered && !sameCover)
                 {
-                    // Sampling the ring must not see our own previous cover.
-                    if (blinkCovered) blinkForm.HideOverlay();
-                    bool presented = blinkForm.PresentCover(coverX, coverY, coverSide);
-                    if (!presented)
-                    {
-                        string error = blinkForm.LastError;
-                        blinkForm.HideOverlay();
-                        blinkCovered = false;
-                        if (blinkOn) blinkOn = false;
-                        if (error != lastBlinkError)
-                        {
-                            lastBlinkError = error;
-                            SendDiag("blink failed " + error);
-                        }
-                        return;
-                    }
-                    blinkX = coverX;
-                    blinkY = coverY;
-                    blinkCoverSide = coverSide;
+                    // Sampling the new ring must not see the old cover.
+                    blinkForm.HideOverlay();
                 }
+                // The taskbar is topmost too. After it re-orders itself (hover
+                // animation, redraw, shell restart) an already-showing cover
+                // can sit behind it while IsWindowVisible still reports true,
+                // or the shell can hide it without our cached flag knowing.
+                // Re-assert the real layered window on every covered tick;
+                // only redraw when its size or position actually changed.
+                bool presented = sameCover
+                    ? blinkForm.KeepPresented()
+                    : blinkForm.PresentCover(coverX, coverY, coverSide);
+                if (!presented)
+                {
+                    string error = blinkForm.LastError;
+                    blinkForm.HideOverlay();
+                    blinkCovered = false;
+                    if (blinkOn) blinkOn = false;
+                    if (error != lastBlinkError)
+                    {
+                        lastBlinkError = error;
+                        SendDiag("blink failed " + error);
+                    }
+                    return;
+                }
+                blinkX = coverX;
+                blinkY = coverY;
+                blinkCoverSide = coverSide;
                 lastBlinkError = "";
                 if (!blinkOn || !blinkCovered)
                 {
@@ -1378,6 +1387,15 @@ namespace DshTrayHover
         static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
         [DllImport("user32.dll")]
         static extern bool ShowWindow(IntPtr hwnd, int cmd);
+        [DllImport("user32.dll")]
+        static extern bool IsWindowVisible(IntPtr hwnd);
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
+        static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        const uint SWP_NOSIZE = 0x0001;
+        const uint SWP_NOMOVE = 0x0002;
+        const uint SWP_NOACTIVATE = 0x0010;
+        const uint SWP_SHOWWINDOW = 0x0040;
         [DllImport("gdi32.dll")]
         static extern IntPtr CreateCompatibleDC(IntPtr hdc);
         [DllImport("gdi32.dll")]
@@ -1652,19 +1670,47 @@ namespace DshTrayHover
                 return false;
             }
             lastError = "";
-            if (!nativeVisible)
+            return KeepPresented();
+        }
+
+        public bool KeepPresented()
+        {
+            if (!IsHandleCreated)
+            {
+                lastError = "cover handle missing";
+                return false;
+            }
+            if (!IsWindowVisible(Handle))
             {
                 ShowWindow(Handle, SW_SHOWNOACTIVATE);
-                nativeVisible = true;
             }
+            // Both the taskbar and this cover are topmost. Keep the cover as
+            // the most recently raised topmost window on every tick so the
+            // shell's own hover/redraw cannot leave it silently underneath.
+            if (!SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW))
+            {
+                lastError = "raise cover failed " + Marshal.GetLastWin32Error();
+                return false;
+            }
+            nativeVisible = IsWindowVisible(Handle);
+            if (!nativeVisible)
+            {
+                lastError = "cover not visible";
+                return false;
+            }
+            lastError = "";
             return true;
         }
 
         public void HideOverlay()
         {
-            if (!nativeVisible || !IsHandleCreated) return;
-            ShowWindow(Handle, SW_HIDE);
-            nativeVisible = false;
+            if (!IsHandleCreated)
+            {
+                nativeVisible = false;
+                return;
+            }
+            if (IsWindowVisible(Handle)) ShowWindow(Handle, SW_HIDE);
+            nativeVisible = IsWindowVisible(Handle);
         }
 
         protected override void Dispose(bool disposing)
