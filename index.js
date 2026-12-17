@@ -948,6 +948,7 @@ export function apply(ctx, config) {
         dismiss: strings.dismiss,
         untitled: strings.untitled,
         trayName: process.env.DSH_SESSION_TOAST_TRAY_NAME || 'DeepSeek Harness',
+        focusPid: String(process.ppid || 0),
       },
     }
     try {

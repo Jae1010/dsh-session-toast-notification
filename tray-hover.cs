@@ -100,6 +100,24 @@ namespace DshTrayHover
         [DllImport("user32.dll")]
         static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint flags);
         [DllImport("user32.dll")]
+        static extern bool SetForegroundWindow(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        static extern bool BringWindowToTop(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")]
+        static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        static extern bool IsIconic(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        static extern bool AllowSetForegroundWindow(uint processId);
+        [DllImport("user32.dll")]
+        static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
+        [DllImport("user32.dll")]
+        static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern int GetWindowText(IntPtr hWnd, StringBuilder buffer, int capacity);
+        [DllImport("user32.dll")]
         static extern bool GetCursorPos(out POINT point);
         [DllImport("dwmapi.dll")]
         static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
@@ -112,6 +130,8 @@ namespace DshTrayHover
         delegate bool EnumProc(IntPtr hwnd, IntPtr param);
         [DllImport("user32.dll")]
         static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr param);
+        [DllImport("user32.dll")]
+        static extern bool EnumWindows(EnumProc callback, IntPtr param);
 
         [StructLayout(LayoutKind.Sequential)]
         struct POINT { public int X; public int Y; }
@@ -131,6 +151,7 @@ namespace DshTrayHover
         string labelDismiss = "Dismiss for now";
         string labelUntitled = "Untitled session";
         string trayName = "DeepSeek Harness";
+        int focusPid = 0;
 
         bool shown = false;
         bool suppressUntilLeave = false;
@@ -311,6 +332,8 @@ namespace DshTrayHover
                 labelDismiss = MapString(labels, "dismiss", labelDismiss);
                 labelUntitled = MapString(labels, "untitled", labelUntitled);
                 trayName = MapString(labels, "trayName", trayName);
+                int parsedPid;
+                if (int.TryParse(MapString(labels, "focusPid", ""), out parsedPid) && parsedPid > 0) focusPid = parsedPid;
             }
 
             List<TrayItem> next = new List<TrayItem>();
@@ -386,6 +409,79 @@ namespace DshTrayHover
                 lock (outputLock) output.WriteLine(serializer.Serialize(message));
             }
             catch { }
+        }
+
+        IntPtr FindDshWindow()
+        {
+            IntPtr preferred = IntPtr.Zero;
+            IntPtr titled = IntPtr.Zero;
+            IntPtr fallback = IntPtr.Zero;
+            EnumWindows(delegate(IntPtr hwnd, IntPtr param)
+            {
+                try
+                {
+                    if (GetWindow(hwnd, 4) != IntPtr.Zero) return true; // GW_OWNER
+                    StringBuilder title = new StringBuilder(512);
+                    GetWindowText(hwnd, title, title.Capacity);
+                    if (title.Length == 0) return true;
+                    uint pid;
+                    GetWindowThreadProcessId(hwnd, out pid);
+                    StringBuilder cls = new StringBuilder(256);
+                    GetClassName(hwnd, cls, cls.Capacity);
+                    bool chrome = cls.ToString().StartsWith("Chrome_WidgetWin_1", StringComparison.Ordinal);
+                    if (focusPid > 0 && (int)pid == focusPid)
+                    {
+                        if (chrome) { preferred = hwnd; return false; }
+                        if (titled == IntPtr.Zero) titled = hwnd;
+                        return true;
+                    }
+                    if (chrome && fallback == IntPtr.Zero)
+                    {
+                        string processName = "";
+                        try { processName = System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; }
+                        catch { }
+                        if (processName.IndexOf("DeepSeek Harness", StringComparison.OrdinalIgnoreCase) >= 0) fallback = hwnd;
+                    }
+                }
+                catch { }
+                return true;
+            }, IntPtr.Zero);
+            if (preferred != IntPtr.Zero) return preferred;
+            if (titled != IntPtr.Zero) return titled;
+            return fallback;
+        }
+
+        // The hover card is deliberately no-activate, so the click belongs to
+        // this helper process, not to DSH. The dsh://open hand-off can only ask
+        // the running app to focus itself, which Windows may deny. Raise the
+        // window here, while this process still owns the click.
+        void BringDshToForeground()
+        {
+            try
+            {
+                IntPtr target = FindDshWindow();
+                if (target == IntPtr.Zero)
+                {
+                    SendDiag("focus skipped: DSH window not found");
+                    return;
+                }
+                bool iconic = IsIconic(target);
+                bool visible = IsWindowVisible(target);
+                if (iconic) ShowWindow(target, 9); // SW_RESTORE
+                else if (!visible) ShowWindow(target, 5); // SW_SHOW
+                uint pid;
+                GetWindowThreadProcessId(target, out pid);
+                bool allowed = pid != 0 && AllowSetForegroundWindow(pid);
+                bool raised = SetForegroundWindow(target);
+                BringWindowToTop(target);
+                bool foreground = GetForegroundWindow() == target;
+                SendDiag("focus pid=" + pid + " iconic=" + iconic.ToString() + " visible=" + visible.ToString()
+                    + " allow=" + allowed.ToString() + " set=" + raised.ToString() + " foreground=" + foreground.ToString());
+            }
+            catch (Exception error)
+            {
+                SendDiag("focus failed " + error.GetType().Name);
+            }
         }
 
         void SendDiag(string text)
@@ -794,7 +890,11 @@ namespace DshTrayHover
                     string session = item.SessionId;
                     HidePopup();
                     suppressUntilLeave = true; // stay closed while the cursor is still on the icon
-                    SendOpen(session);
+                    if (!string.IsNullOrEmpty(session))
+                    {
+                        BringDshToForeground();
+                        SendOpen(session);
+                    }
                 }
                 return;
             }
