@@ -4,8 +4,8 @@
 // keeps it fed over stdin with the unhandled notifications (newest first).
 // It watches the DSH tray icon with UI Automation; hovering that icon shows a
 // small card listing the queued notifications. Clicking a row asks the host
-// to open that session; clicking the footer hides the card until the mouse
-// leaves the icon ("dismiss for now", like WeChat's "not now" action).
+// to open that session; clicking the compact footer button stops the tray
+// icon blink for the current queue while keeping every listed notification.
 //
 // Links: System.Windows.Forms, System.Drawing, System.Web.Extensions,
 // UIAutomationClient, UIAutomationTypes, WindowsBase. ASCII only: csc on a
@@ -44,9 +44,10 @@ namespace DshTrayHover
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             string previewPath = args.Length >= 2 && args[0] == "--render" ? args[1] : "";
+            bool testHooks = args.Length >= 1 && args[0] == "--test-hooks";
             int previewOffsetMs = 0;
             if (previewPath.Length > 0 && args.Length >= 3) int.TryParse(args[2], out previewOffsetMs);
-            PopupForm form = new PopupForm(previewPath, Math.Max(0, previewOffsetMs));
+            PopupForm form = new PopupForm(previewPath, Math.Max(0, previewOffsetMs), testHooks);
             IntPtr unused = form.Handle; // create the window before the reader starts
             Thread reader = new Thread(delegate() { ReadLoop(form); });
             reader.IsBackground = true;
@@ -151,6 +152,7 @@ namespace DshTrayHover
         readonly StreamWriter output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
         readonly object outputLock = new object();
         readonly string previewPath = "";
+        readonly bool testHooks = false;
 
         List<TrayItem> items = new List<TrayItem>();
         string labelDismiss = "Dismiss for now";
@@ -164,6 +166,7 @@ namespace DshTrayHover
         BlinkOverlayForm blinkForm = null;
         bool blinkOn = false;
         bool blinkCovered = false;
+        bool blinkMuted = false;
         string lastBlinkError = "";
         int topIndex = 0;
         int hoverRow = -1;
@@ -176,6 +179,8 @@ namespace DshTrayHover
         string foundTrayName = "";
         int blinkX = 0, blinkY = 0, blinkCoverSide = 0;
         Rectangle popupScreen = Rectangle.Empty;
+        Rectangle dismissButton = Rectangle.Empty;
+        Dictionary<string, string> itemSignatures = new Dictionary<string, string>();
         DateTime outsideSince = DateTime.MinValue;
         DateTime marqueeStart = DateTime.UtcNow;
         bool marqueeActive = false;
@@ -193,13 +198,15 @@ namespace DshTrayHover
         Bitmap toneSheet;
         readonly StringFormat fmtTitle = new StringFormat(StringFormatFlags.NoWrap);
         readonly StringFormat fmtOne = new StringFormat(StringFormatFlags.NoWrap);
+        readonly StringFormat fmtButton = new StringFormat(StringFormatFlags.NoWrap);
 
         Color colorBg, colorTitle, colorPreview, colorFooter, colorDivider, colorBorder, colorHover, colorTrack, colorThumb;
 
-        public PopupForm(string previewPath, int previewOffsetMs)
+        public PopupForm(string previewPath, int previewOffsetMs, bool testHooks)
         {
             this.previewPath = previewPath ?? "";
             this.previewOffsetMs = previewOffsetMs;
+            this.testHooks = testHooks;
             Text = "DSH tray notifications";
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
@@ -217,6 +224,10 @@ namespace DshTrayHover
             fmtOne.Trimming = StringTrimming.EllipsisCharacter;
             fmtOne.Alignment = StringAlignment.Far;
             fmtOne.FormatFlags |= StringFormatFlags.NoClip;
+            fmtButton.Alignment = StringAlignment.Center;
+            fmtButton.LineAlignment = StringAlignment.Center;
+            fmtButton.Trimming = StringTrimming.EllipsisCharacter;
+            fmtButton.FormatFlags |= StringFormatFlags.NoClip;
 
             timer.Interval = PollTickMs;
             timer.Tick += delegate(object sender, EventArgs args) { Poll(); };
@@ -384,7 +395,13 @@ namespace DshTrayHover
             try { message = serializer.Deserialize<Dictionary<string, object>>(line); }
             catch { return; }
             if (message == null) return;
-            if (MapString(message, "type", "") != "state") return;
+            string messageType = MapString(message, "type", "");
+            if (testHooks && messageType.StartsWith("test-", StringComparison.Ordinal))
+            {
+                HandleTestHook(messageType, message);
+                return;
+            }
+            if (messageType != "state") return;
 
             Dictionary<string, object> labels = null;
             object rawLabels;
@@ -399,6 +416,7 @@ namespace DshTrayHover
             }
 
             List<TrayItem> next = new List<TrayItem>();
+            Dictionary<string, string> nextSignatures = new Dictionary<string, string>();
             object rawItems;
             if (message.TryGetValue("items", out rawItems))
             {
@@ -418,17 +436,41 @@ namespace DshTrayHover
                         item.Detail = MapString(map, "detail", "");
                         item.Tone = MapString(map, "tone", "");
                         next.Add(item);
+                        string itemKey = item.Id.Length > 0 ? item.Id : "row:" + (next.Count - 1);
+                        nextSignatures[itemKey] = item.SessionId + "\u001f" + item.Kind + "\u001f"
+                            + item.Title + "\u001f" + item.Status + "\u001f" + item.Detail + "\u001f" + item.Tone;
                     }
                 }
             }
+            bool noticeArrived = false;
+            foreach (KeyValuePair<string, string> pair in nextSignatures)
+            {
+                string oldSignature;
+                if (!itemSignatures.TryGetValue(pair.Key, out oldSignature)
+                    || !string.Equals(oldSignature, pair.Value, StringComparison.Ordinal))
+                {
+                    noticeArrived = true;
+                    break;
+                }
+            }
+            itemSignatures = nextSignatures;
             items = next;
             topIndex = Math.Min(topIndex, Math.Max(0, items.Count - MaxVisibleRows));
             if (items.Count == 0)
             {
+                blinkMuted = false;
                 HidePopup();
                 HideBlink();
                 Invalidate();
                 return;
+            }
+            // "Dismiss for now" applies to the notifications that were on
+            // screen at that moment. A newly arrived or updated notice needs
+            // attention again, so the icon resumes its normal blink.
+            if (blinkMuted && noticeArrived)
+            {
+                blinkMuted = false;
+                SendDiag("blink resumed for new notice");
             }
             if (!string.IsNullOrEmpty(previewPath))
             {
@@ -442,6 +484,9 @@ namespace DshTrayHover
                 int regionType = GetWindowRgnBox(Handle, out regionBox);
                 SendDiag("preview width=" + Width + " height=" + Height + " card=" + cardW + "x" + totalH
                     + " region=" + regionType + ":" + regionBox.Left + "," + regionBox.Top + "," + regionBox.Right + "," + regionBox.Bottom);
+                SendDiag("preview dismiss x=" + dismissButton.X + " y=" + dismissButton.Y
+                    + " w=" + dismissButton.Width + " h=" + dismissButton.Height
+                    + " rightGap=" + (cardW - dismissButton.Right) + " bottomGap=" + (totalH - dismissButton.Bottom));
                 ExitNow();
                 return;
             }
@@ -451,6 +496,38 @@ namespace DshTrayHover
                 Invalidate();
             }
             UpdateBlink();
+        }
+
+        // Test-only probes used by _test/tray-harness.mjs. A normal helper
+        // never gets --test-hooks, so these messages are ignored in production.
+        void HandleTestHook(string type, Dictionary<string, object> message)
+        {
+            if (type == "test-show")
+            {
+                if (items.Count > 0)
+                {
+                    if (iconScreen.IsEmpty) iconScreen = new Rectangle(200, 200, 48, 48);
+                    ShowPopup();
+                }
+                SendDiag("test show shown=" + shown + " muted=" + blinkMuted + " items=" + items.Count);
+                return;
+            }
+            if (type == "test-click")
+            {
+                string target = MapString(message, "target", "footer");
+                Point at = target == "outside-footer"
+                    ? new Point(dismissButton.Left - S(5f), dismissButton.Top + dismissButton.Height / 2)
+                    : new Point(dismissButton.Left + dismissButton.Width / 2, dismissButton.Top + dismissButton.Height / 2);
+                bool hit = dismissButton.Contains(at);
+                OnMouseDown(new MouseEventArgs(MouseButtons.Left, 1, at.X, at.Y, 0));
+                SendDiag("test click target=" + target + " hit=" + hit + " shown=" + shown
+                    + " muted=" + blinkMuted + " items=" + items.Count);
+                return;
+            }
+            if (type == "test-state")
+            {
+                SendDiag("test state shown=" + shown + " muted=" + blinkMuted + " items=" + items.Count);
+            }
         }
 
         public void ExitNow()
@@ -724,13 +801,22 @@ namespace DshTrayHover
         {
             pad = S(8f);
             rowH = S(40f);
-            footerH = S(38f);
+            footerH = S(34f);
             visibleRows = Math.Min(items.Count, MaxVisibleRows);
             cardW = S(260f);
             listTop = pad;
             listH = visibleRows * rowH;
             footerTop = listTop + listH;
-            totalH = footerTop + S(1f) + footerH + pad;
+            int buttonH = S(24f);
+            int buttonMaxW = Math.Max(S(36f), cardW - S(18f));
+            float labelW = 0f;
+            using (Graphics g = CreateGraphics())
+                labelW = g.MeasureString(labelDismiss, footerFont, new SizeF(100000f, 100000f), fmtButton).Width;
+            int buttonW = Math.Min(buttonMaxW, Math.Max(S(40f), (int)Math.Ceiling(labelW) + S(8f)));
+            int buttonX = cardW - S(10f) - buttonW;
+            int buttonY = footerTop + S(5f);
+            dismissButton = new Rectangle(buttonX, buttonY, buttonW, buttonH);
+            totalH = dismissButton.Bottom + S(5f);
         }
 
         Rectangle TrackRect()
@@ -811,7 +897,7 @@ namespace DshTrayHover
         {
             try
             {
-                if (items.Count == 0 || iconScreen.IsEmpty)
+                if (items.Count == 0 || blinkMuted || iconScreen.IsEmpty)
                 {
                     HideBlink();
                     return;
@@ -954,7 +1040,7 @@ namespace DshTrayHover
                 return;
             }
 
-            if (overIcon || overPopup)
+            if (overIcon || overPopup || testHooks)
             {
                 outsideSince = DateTime.MinValue;
             }
@@ -979,7 +1065,7 @@ namespace DshTrayHover
                     int index = row;
                     if (index >= 0 && index < visibleRows) newHoverRow = index;
                 }
-                else if (local.Y >= footerTop + 1 && local.Y < totalH)
+                else if (dismissButton.Contains(local))
                 {
                     newHoverFooter = true;
                 }
@@ -1031,10 +1117,13 @@ namespace DshTrayHover
                 }
                 return;
             }
-            if (e.Y >= footerTop + 1)
+            if (dismissButton.Contains(e.Location))
             {
-                HidePopup();
-                suppressUntilLeave = true;
+                // Stop only the tray blink. Keep the card open and every
+                // queued row in place so the hover information stays readable.
+                if (!blinkMuted) SendDiag("blink muted by footer");
+                blinkMuted = true;
+                HideBlink();
             }
         }
 
@@ -1083,7 +1172,7 @@ namespace DshTrayHover
                 int candidate = (e.Y - listTop) / Math.Max(1, rowH);
                 if (candidate >= 0 && candidate < visibleRows) row = candidate;
             }
-            else if (e.Y >= footerTop + 1)
+            else if (dismissButton.Contains(e.Location))
             {
                 footer = true;
             }
@@ -1192,7 +1281,6 @@ namespace DshTrayHover
             float iconSlot = S(18f);
             float iconGap = S(5f);
             float textRight = S(14f) + (items.Count > MaxVisibleRows ? S(8f) : 0f);
-            float footerW = Width - textLeft - S(15f);
             double elapsedMs = previewPath.Length > 0 ? (double)previewOffsetMs : (DateTime.UtcNow - marqueeStart).TotalMilliseconds;
             bool anyMarquee = false;
             float reportLeft = 0f;
@@ -1278,16 +1366,16 @@ namespace DshTrayHover
                     + " rows " + notes.ToString();
             }
 
-            // Divider above the footer.
-            float lineY = footerTop + 0.5f;
-            using (Pen line = new Pen(colorDivider, 1f))
-                g.DrawLine(line, pad, lineY, Width - pad, lineY);
-
-            // Dismiss footer.
+            // Compact "Dismiss for now" button: a label-sized pill instead of
+            // a full-width footer row. A quiet rest fill makes its smaller
+            // click target visible; hover darkens it slightly for feedback.
+            using (GraphicsPath pillPath = RoundedRect(new RectangleF(dismissButton.Left, dismissButton.Top, dismissButton.Width, dismissButton.Height), S(7f)))
+            using (SolidBrush pillBrush = new SolidBrush(hoverFooter ? colorTrack : colorHover))
+                g.FillPath(pillBrush, pillPath);
             using (SolidBrush footerBrush = new SolidBrush(colorFooter))
             {
-                RectangleF footerRect = new RectangleF(textLeft, footerTop + 1 + S(8f), footerW, footerH - S(6f));
-                g.DrawString(labelDismiss, footerFont, footerBrush, footerRect, fmtOne);
+                RectangleF footerRect = new RectangleF(dismissButton.Left, dismissButton.Top, dismissButton.Width, dismissButton.Height);
+                g.DrawString(labelDismiss, footerFont, footerBrush, footerRect, fmtButton);
             }
 
             // Scrollbar.
