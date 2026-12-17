@@ -275,6 +275,48 @@ const STRINGS = {
   },
 }
 
+const TRAY_STATUS_LABEL_KEYS = [
+  'completed', 'aborted', 'blocked', 'error', 'max-tokens', 'interrupted',
+  'finished', 'question', 'approval', 'goalDone', 'goalBlocked',
+]
+
+const TRAY_TONES = [
+  ['\u2705', 'done'],
+  ['\u{1F3AF}', 'goal'],
+  ['\u23F9', 'stopped'],
+  ['\u23F8', 'paused'],
+  ['\u274C', 'error'],
+  ['\u26D4', 'blocked'],
+  ['\u26A0', 'warning'],
+  ['\u{1F50C}', 'interrupted'],
+  ['\u{1F514}', 'finished'],
+  ['\u2753', 'question'],
+  ['\u{1F510}', 'approval'],
+]
+
+/** Plain one-line text for the WinForms card, which cannot draw colour emoji. */
+function tidyTrayText(value) {
+  return String(value || '')
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    // The tray card is painted with GDI+ text, which has no colour emoji;
+    // strip pictographs so status words stay readable instead of tofu boxes.
+    .replace(/[\p{Extended_Pictographic}\uFE0F\u200D]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/** A colour/glyph family for the status column, independent of the label wording. */
+function trayTone(rawStatus, kind) {
+  const raw = String(rawStatus || '')
+  for (const [icon, tone] of TRAY_TONES) {
+    if (raw.includes(icon)) return tone
+  }
+  if (kind === 'question') return 'question'
+  if (kind === 'approval') return 'approval'
+  if (kind === 'turn') return 'done'
+  return 'info'
+}
+
 export function apply(ctx, config) {
   const settings = { ...DEFAULTS }
   if (config && typeof config === 'object') {
@@ -725,25 +767,22 @@ export function apply(ctx, config) {
 
   // ---- tray hover card ---------------------------------------------------
 
-  /** Title / status / preview for one row, derived from the toast's own lines. */
+  /** Title / status / optional detail / visual tone for one row of the hover card. */
   function trayDisplay(kind, lines) {
-    const tidy = (value) => String(value || '')
-      .replace(/[\u0000-\u001f\u007f]+/g, ' ')
-      // The tray card is painted with GDI+ text, which has no colour emoji;
-      // strip pictographs so status words stay readable instead of tofu boxes.
-      .replace(/[\p{Extended_Pictographic}\uFE0F\u200D]+/gu, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-    const list = (Array.isArray(lines) ? lines : []).map(tidy).filter(Boolean)
+    const rawLines = (Array.isArray(lines) ? lines : []).map((value) => String(value || ''))
+    const rawHead = rawLines[0] || ''
+    const rawSep = rawHead.indexOf(' · ')
+    const rawStatus = rawSep > 0 ? rawHead.slice(0, rawSep) : ''
+    const list = rawLines.map(tidyTrayText).filter(Boolean)
     const head = list[0] || ''
     const sep = head.indexOf(' · ')
     const fallback = kind === 'question'
       ? strings.question
       : kind === 'approval' ? strings.approval : strings.finished
-    const status = (tidy(sep > 0 ? head.slice(0, sep) : fallback) || strings.finished).slice(0, 40)
+    const status = (tidyTrayText(sep > 0 ? head.slice(0, sep) : fallback) || strings.finished).slice(0, 40)
     const title = ((sep > 0 ? head.slice(sep + 3) : strings.untitled).trim() || strings.untitled).slice(0, 80)
     const detail = list.slice(1).join(' · ').slice(0, 240)
-    return { title, status, detail }
+    return { title, status, detail, tone: trayTone(rawStatus, kind) }
   }
 
   function trayRows() {
@@ -756,6 +795,7 @@ export function apply(ctx, config) {
         title: entry.title,
         status: entry.status,
         detail: entry.detail,
+        tone: entry.tone,
         at: new Date(entry.at).toISOString(),
       }))
   }
@@ -947,6 +987,7 @@ export function apply(ctx, config) {
       labels: {
         dismiss: strings.dismiss,
         untitled: strings.untitled,
+        statusSamples: TRAY_STATUS_LABEL_KEYS.map((key) => tidyTrayText(strings[key])).join('\u001f'),
         trayName: process.env.DSH_SESSION_TOAST_TRAY_NAME || 'DeepSeek Harness',
         focusPid: String(process.ppid || 0),
       },

@@ -44,7 +44,9 @@ namespace DshTrayHover
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             string previewPath = args.Length >= 2 && args[0] == "--render" ? args[1] : "";
-            PopupForm form = new PopupForm(previewPath);
+            int previewOffsetMs = 0;
+            if (previewPath.Length > 0 && args.Length >= 3) int.TryParse(args[2], out previewOffsetMs);
+            PopupForm form = new PopupForm(previewPath, Math.Max(0, previewOffsetMs));
             IntPtr unused = form.Handle; // create the window before the reader starts
             Thread reader = new Thread(delegate() { ReadLoop(form); });
             reader.IsBackground = true;
@@ -81,6 +83,7 @@ namespace DshTrayHover
         public string Title = "";
         public string Status = "";
         public string Detail = "";
+        public string Tone = "";
     }
 
     class PopupForm : Form
@@ -144,6 +147,7 @@ namespace DshTrayHover
 
         readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+        readonly System.Windows.Forms.Timer marqueeTimer = new System.Windows.Forms.Timer();
         readonly StreamWriter output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
         readonly object outputLock = new object();
         readonly string previewPath = "";
@@ -151,6 +155,7 @@ namespace DshTrayHover
         List<TrayItem> items = new List<TrayItem>();
         string labelDismiss = "Dismiss for now";
         string labelUntitled = "Untitled session";
+        string labelStatusSamples = "";
         string trayName = "DeepSeek Harness";
         int focusPid = 0;
 
@@ -173,25 +178,32 @@ namespace DshTrayHover
         int blinkX = 0, blinkY = 0, blinkCoverSide = 0;
         Rectangle popupScreen = Rectangle.Empty;
         DateTime outsideSince = DateTime.MinValue;
+        DateTime marqueeStart = DateTime.UtcNow;
+        bool marqueeActive = false;
+        int previewOffsetMs = 0;
+        string lastMarqueeDiag = "";
 
         float scale = 1f;
         int pad, rowH, footerH, visibleRows, listTop, listH, footerTop, totalH, cardW;
+        float statusColW = 0f;
 
         bool draggingThumb = false;
         int dragOffset = 0;
         Rectangle dragTrack = Rectangle.Empty;
         Rectangle dragThumb = Rectangle.Empty;
 
-        Font titleFont, previewFont, footerFont;
+        Font titleFont, statusFont, iconFont, footerFont;
         readonly StringFormat fmtTitle = new StringFormat(StringFormatFlags.NoWrap);
-        readonly StringFormat fmtPreview = new StringFormat(StringFormatFlags.LineLimit);
+        readonly StringFormat fmtStatus = new StringFormat(StringFormatFlags.NoWrap);
+        readonly StringFormat fmtIcon = new StringFormat(StringFormatFlags.NoWrap);
         readonly StringFormat fmtOne = new StringFormat(StringFormatFlags.NoWrap);
 
         Color colorBg, colorTitle, colorPreview, colorFooter, colorDivider, colorBorder, colorHover, colorTrack, colorThumb;
 
-        public PopupForm(string previewPath)
+        public PopupForm(string previewPath, int previewOffsetMs)
         {
             this.previewPath = previewPath ?? "";
+            this.previewOffsetMs = previewOffsetMs;
             Text = "DSH tray notifications";
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
@@ -203,10 +215,15 @@ namespace DshTrayHover
             AutoScaleMode = AutoScaleMode.None;
             DoubleBuffered = true;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
-            fmtTitle.Trimming = StringTrimming.EllipsisCharacter;
+            fmtTitle.Trimming = StringTrimming.None;
+            fmtTitle.LineAlignment = StringAlignment.Center;
             fmtTitle.FormatFlags |= StringFormatFlags.NoClip;
-            fmtPreview.Trimming = StringTrimming.EllipsisCharacter;
-            fmtPreview.FormatFlags |= StringFormatFlags.NoClip;
+            fmtStatus.Trimming = StringTrimming.EllipsisCharacter;
+            fmtStatus.LineAlignment = StringAlignment.Center;
+            fmtStatus.FormatFlags |= StringFormatFlags.NoClip;
+            fmtIcon.Alignment = StringAlignment.Center;
+            fmtIcon.LineAlignment = StringAlignment.Center;
+            fmtIcon.FormatFlags |= StringFormatFlags.NoClip;
             fmtOne.Trimming = StringTrimming.EllipsisCharacter;
             fmtOne.Alignment = StringAlignment.Far;
             fmtOne.FormatFlags |= StringFormatFlags.NoClip;
@@ -214,6 +231,11 @@ namespace DshTrayHover
             timer.Interval = PollTickMs;
             timer.Tick += delegate(object sender, EventArgs args) { Poll(); };
             timer.Start();
+            marqueeTimer.Interval = 33;
+            marqueeTimer.Tick += delegate(object sender, EventArgs args)
+            {
+                if (shown && marqueeActive) Invalidate();
+            };
             output.AutoFlush = true;
         }
 
@@ -262,7 +284,8 @@ namespace DshTrayHover
             try { using (FontFamily probe = new FontFamily(family)) { } }
             catch { family = SystemFonts.MessageBoxFont.Name; }
             titleFont = new Font(family, 10.5f, FontStyle.Bold, GraphicsUnit.Point);
-            previewFont = new Font(family, 9f, FontStyle.Regular, GraphicsUnit.Point);
+            statusFont = new Font(family, 9f, FontStyle.Regular, GraphicsUnit.Point);
+            iconFont = new Font("Segoe UI Symbol", 9f, FontStyle.Bold, GraphicsUnit.Point);
             footerFont = new Font(family, 9.5f, FontStyle.Regular, GraphicsUnit.Point);
         }
 
@@ -303,6 +326,45 @@ namespace DshTrayHover
             }
         }
 
+        Color ToneColor(string tone)
+        {
+            bool dark = themeDark;
+            switch ((tone ?? "").Trim().ToLowerInvariant())
+            {
+                case "done":
+                case "goal": return dark ? Color.FromArgb(255, 126, 231, 135) : Color.FromArgb(255, 22, 163, 74);
+                case "question": return dark ? Color.FromArgb(255, 96, 165, 250) : Color.FromArgb(255, 37, 99, 235);
+                case "approval": return dark ? Color.FromArgb(255, 192, 132, 252) : Color.FromArgb(255, 147, 51, 234);
+                case "warning": return dark ? Color.FromArgb(255, 251, 191, 36) : Color.FromArgb(255, 217, 119, 6);
+                case "error":
+                case "blocked": return dark ? Color.FromArgb(255, 248, 113, 113) : Color.FromArgb(255, 220, 38, 38);
+                case "stopped":
+                case "paused":
+                case "interrupted": return dark ? Color.FromArgb(255, 180, 184, 192) : Color.FromArgb(255, 107, 114, 128);
+                case "finished": return dark ? Color.FromArgb(255, 96, 165, 250) : Color.FromArgb(255, 37, 99, 235);
+                default: return colorPreview;
+            }
+        }
+
+        string ToneGlyph(string tone)
+        {
+            switch ((tone ?? "").Trim().ToLowerInvariant())
+            {
+                case "done":
+                case "goal": return "\u2713";
+                case "question": return "?";
+                case "approval": return "!";
+                case "warning": return "!";
+                case "error":
+                case "blocked": return "\u00d7";
+                case "stopped": return "\u25a0";
+                case "paused":
+                case "interrupted": return "\u2161";
+                case "finished": return "\u25cf";
+                default: return "\u25cf";
+            }
+        }
+
         void SetTop(int value)
         {
             int maxTop = Math.Max(0, items.Count - MaxVisibleRows);
@@ -336,6 +398,8 @@ namespace DshTrayHover
             {
                 labelDismiss = MapString(labels, "dismiss", labelDismiss);
                 labelUntitled = MapString(labels, "untitled", labelUntitled);
+                labelStatusSamples = MapString(labels, "statusSamples", labelStatusSamples);
+                statusColW = 0f;
                 trayName = MapString(labels, "trayName", trayName);
                 int parsedPid;
                 if (int.TryParse(MapString(labels, "focusPid", ""), out parsedPid) && parsedPid > 0) focusPid = parsedPid;
@@ -359,6 +423,7 @@ namespace DshTrayHover
                         item.Title = MapString(map, "title", "");
                         item.Status = MapString(map, "status", "");
                         item.Detail = MapString(map, "detail", "");
+                        item.Tone = MapString(map, "tone", "");
                         next.Add(item);
                     }
                 }
@@ -509,11 +574,13 @@ namespace DshTrayHover
                 int h = Math.Max(1, Height);
                 using (Bitmap bitmap = new Bitmap(w, h, PixelFormat.Format32bppArgb))
                 {
+                    bitmap.SetResolution(96f * scale, 96f * scale);
                     using (Graphics g = Graphics.FromImage(bitmap))
                     {
                         g.Clear(Color.Transparent);
                         PaintCard(g);
                     }
+                    if (lastMarqueeDiag.Length > 0) SendDiag("preview notes " + lastMarqueeDiag);
                     bitmap.Save(previewPath, ImageFormat.Png);
                 }
             }
@@ -663,10 +730,10 @@ namespace DshTrayHover
         void ComputeMetrics()
         {
             pad = S(8f);
-            rowH = S(66f);
-            footerH = S(46f);
+            rowH = S(40f);
+            footerH = S(38f);
             visibleRows = Math.Min(items.Count, MaxVisibleRows);
-            cardW = S(360f);
+            cardW = S(300f);
             listTop = pad;
             listH = visibleRows * rowH;
             footerTop = listTop + listH;
@@ -718,6 +785,9 @@ namespace DshTrayHover
             if (items.Count == 0 || shown) return;
             ApplyTheme(false);
             shown = true;
+            marqueeStart = DateTime.UtcNow;
+            marqueeActive = false;
+            marqueeTimer.Start();
             suppressUntilLeave = false;
             hoverRow = -1;
             hoverFooter = false;
@@ -728,6 +798,8 @@ namespace DshTrayHover
 
         void HidePopup()
         {
+            marqueeTimer.Stop();
+            marqueeActive = false;
             draggingThumb = false;
             hoverRow = -1;
             hoverFooter = false;
@@ -1077,6 +1149,40 @@ namespace DshTrayHover
             PaintCard(e.Graphics);
         }
 
+        void EnsureStatusMetrics(Graphics g)
+        {
+            if (statusColW > 0f) return;
+            float maxW = 0f;
+            if (!string.IsNullOrEmpty(labelStatusSamples))
+            {
+                string[] samples = labelStatusSamples.Split('\u001f');
+                for (int i = 0; i < samples.Length; i++)
+                {
+                    string sample = samples[i].Trim();
+                    if (sample.Length == 0) continue;
+                    float width = g.MeasureString(sample, statusFont, new SizeF(100000f, rowH), fmtStatus).Width;
+                    if (width > maxW) maxW = width;
+                }
+            }
+            if (maxW <= 0f) maxW = S(72f);
+            statusColW = S(16f) + S(5f) + maxW + S(2f);
+        }
+
+        float MarqueeOffset(float overflow, int slot, double elapsedMs)
+        {
+            if (overflow <= 0f) return 0f;
+            float speed = Math.Max(1f, (float)S(44f));
+            float pauseMs = 800f;
+            float travelMs = overflow / speed * 1000f;
+            float cycleMs = 2f * pauseMs + 2f * travelMs;
+            double local = (elapsedMs + slot * 500.0) % cycleMs;
+            if (local < 0.0) local += cycleMs;
+            if (local < pauseMs) return 0f;
+            if (local < pauseMs + travelMs) return -overflow * (float)((local - pauseMs) / travelMs);
+            if (local < 2f * pauseMs + travelMs) return -overflow;
+            return -overflow * (1f - (float)((local - (2.0 * pauseMs + travelMs)) / travelMs));
+        }
+
         void PaintCard(Graphics g)
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -1099,11 +1205,21 @@ namespace DshTrayHover
                     g.FillPath(brush, hp);
             }
 
+            EnsureStatusMetrics(g);
             float textLeft = S(16f);
-            float textRight = S(15f) + (items.Count > MaxVisibleRows ? S(8f) : 0f);
-            float textW = Width - textLeft - textRight;
+            float iconSlot = S(16f);
+            float iconGap = S(5f);
+            float statusTextLeft = textLeft + iconSlot + iconGap;
+            float statusTextW = Math.Max(S(20f), statusColW - iconSlot - iconGap);
+            float titleLeft = textLeft + statusColW + S(10f);
+            float textRight = S(14f) + (items.Count > MaxVisibleRows ? S(8f) : 0f);
+            float titleW = Math.Max(S(30f), Width - titleLeft - textRight);
+            float footerW = Width - textLeft - S(15f);
+            double elapsedMs = previewPath.Length > 0 ? (double)previewOffsetMs : (DateTime.UtcNow - marqueeStart).TotalMilliseconds;
+            bool anyMarquee = false;
+            StringBuilder notes = previewPath.Length > 0 ? new StringBuilder() : null;
             using (SolidBrush titleBrush = new SolidBrush(colorTitle))
-            using (SolidBrush previewBrush = new SolidBrush(colorPreview))
+            using (SolidBrush statusBrush = new SolidBrush(colorPreview))
             {
                 for (int slot = 0; slot < visibleRows; slot++)
                 {
@@ -1111,18 +1227,54 @@ namespace DshTrayHover
                     if (index < 0 || index >= items.Count) continue;
                     TrayItem item = items[index];
                     int y = listTop + slot * rowH;
-                    string title = (item.Title ?? "").Trim();
-                    if (title.Length == 0) title = labelUntitled;
-                    RectangleF titleRect = new RectangleF(textLeft, y + S(9f), textW, S(22f));
-                    g.DrawString(title, titleFont, titleBrush, titleRect, fmtTitle);
+                    string tone = (item.Tone ?? "").Trim();
+                    if (tone.Length == 0) tone = "info";
+                    RectangleF iconRect = new RectangleF(textLeft, y, iconSlot, rowH);
+                    using (SolidBrush iconBrush = new SolidBrush(ToneColor(tone)))
+                        g.DrawString(ToneGlyph(tone), iconFont, iconBrush, iconRect, fmtIcon);
 
                     string status = (item.Status ?? "").Trim();
-                    string detail = (item.Detail ?? "").Trim();
-                    string preview = status;
-                    if (detail.Length > 0) preview = status.Length > 0 ? status + " \u00b7 " + detail : detail;
-                    RectangleF previewRect = new RectangleF(textLeft, y + S(32f), textW, S(32f));
-                    g.DrawString(preview, previewFont, previewBrush, previewRect, fmtPreview);
+                    RectangleF statusRect = new RectangleF(statusTextLeft, y, statusTextW, rowH);
+                    g.DrawString(status, statusFont, statusBrush, statusRect, fmtStatus);
+
+                    string title = (item.Title ?? "").Trim();
+                    if (title.Length == 0) title = labelUntitled;
+                    float measured = g.MeasureString(title, titleFont, new SizeF(100000f, rowH), fmtTitle).Width;
+                    float overflow = measured - titleW;
+                    float offset = 0f;
+                    if (overflow > 0.5f)
+                    {
+                        overflow += S(3f);
+                        offset = MarqueeOffset(overflow, slot, elapsedMs);
+                        anyMarquee = true;
+                    }
+                    else
+                    {
+                        overflow = 0f;
+                    }
+                    RectangleF titleClip = new RectangleF(titleLeft, y, titleW, rowH);
+                    GraphicsState saved = g.Save();
+                    g.SetClip(titleClip, CombineMode.Intersect);
+                    RectangleF titleRect = new RectangleF(titleLeft + offset, y, measured + S(8f), rowH);
+                    g.DrawString(title, titleFont, titleBrush, titleRect, fmtTitle);
+                    g.Restore(saved);
+                    if (notes != null)
+                    {
+                        notes.Append("slot=").Append(slot)
+                            .Append(" overflow=").Append((int)Math.Round(overflow))
+                            .Append(" offset=").Append((int)Math.Round(offset))
+                            .Append("; ");
+                    }
                 }
+            }
+            marqueeActive = anyMarquee;
+            if (notes != null)
+            {
+                lastMarqueeDiag = "statusCol=" + ((int)Math.Round(statusColW))
+                    + " titleLeft=" + ((int)Math.Round(titleLeft))
+                    + " titleW=" + ((int)Math.Round(titleW))
+                    + " marquee=" + (anyMarquee ? "1" : "0")
+                    + " rows " + notes.ToString();
             }
 
             // Divider above the footer.
@@ -1133,7 +1285,7 @@ namespace DshTrayHover
             // Dismiss footer.
             using (SolidBrush footerBrush = new SolidBrush(colorFooter))
             {
-                RectangleF footerRect = new RectangleF(textLeft, footerTop + 1 + S(8f), textW, footerH - S(6f));
+                RectangleF footerRect = new RectangleF(textLeft, footerTop + 1 + S(8f), footerW, footerH - S(6f));
                 g.DrawString(labelDismiss, footerFont, footerBrush, footerRect, fmtOne);
             }
 
@@ -1165,6 +1317,7 @@ namespace DshTrayHover
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             timer.Stop();
+            marqueeTimer.Stop();
             DisposeBlink();
             base.OnFormClosed(e);
         }
