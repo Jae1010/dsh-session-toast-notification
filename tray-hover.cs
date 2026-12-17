@@ -115,6 +115,11 @@ namespace DshTrayHover
 
         [StructLayout(LayoutKind.Sequential)]
         struct POINT { public int X; public int Y; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+        [DllImport("user32.dll")]
+        static extern int GetWindowRgnBox(IntPtr hwnd, out RECT box);
 
         readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
@@ -129,8 +134,9 @@ namespace DshTrayHover
 
         bool shown = false;
         bool suppressUntilLeave = false;
-        bool dwmRounded = false;
         bool themeDark = false;
+        BlinkOverlayForm blinkForm = null;
+        bool blinkOn = false;
         int topIndex = 0;
         int hoverRow = -1;
         bool hoverFooter = false;
@@ -217,9 +223,9 @@ namespace DshTrayHover
             int rounded = 2; // DWMWCP_ROUND
             try
             {
-                dwmRounded = DwmSetWindowAttribute(Handle, 33, ref rounded, 4) == 0;
+                DwmSetWindowAttribute(Handle, 33, ref rounded, 4);
             }
-            catch { dwmRounded = false; }
+            catch { }
             BuildFonts();
             ApplyTheme(true);
         }
@@ -334,6 +340,7 @@ namespace DshTrayHover
             if (items.Count == 0)
             {
                 HidePopup();
+                HideBlink();
                 Invalidate();
                 return;
             }
@@ -345,6 +352,10 @@ namespace DshTrayHover
                 ApplyTheme(true);
                 ShowPopup();
                 RenderPreview();
+                RECT regionBox;
+                int regionType = GetWindowRgnBox(Handle, out regionBox);
+                SendDiag("preview width=" + Width + " height=" + Height + " card=" + cardW + "x" + totalH
+                    + " region=" + regionType + ":" + regionBox.Left + "," + regionBox.Top + "," + regionBox.Right + "," + regionBox.Bottom);
                 ExitNow();
                 return;
             }
@@ -353,6 +364,7 @@ namespace DshTrayHover
                 LayoutPopup();
                 Invalidate();
             }
+            UpdateBlink();
         }
 
         public void ExitNow()
@@ -571,6 +583,10 @@ namespace DshTrayHover
             if (y < work.Top + S(6f)) y = work.Top + S(6f);
             popupScreen = new Rectangle(x, y, cardW, totalH);
             SetWindowPos(Handle, new IntPtr(-1), x, y, cardW, totalH, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+            // WinForms keeps the old window region when code moves the form with
+            // SetWindowPos, which clipped a grown card at its initial 300x300.
+            // Re-apply the rounded shape for the exact bounds every time.
+            ApplyCardRegion(cardW, totalH);
         }
 
         void ShowPopup()
@@ -602,12 +618,86 @@ namespace DshTrayHover
             Invalidate();
         }
 
+        void UpdateBlink()
+        {
+            try
+            {
+                if (items.Count == 0 || iconScreen.IsEmpty)
+                {
+                    HideBlink();
+                    return;
+                }
+                if (blinkForm == null) blinkForm = new BlinkOverlayForm();
+                int baseSize = Math.Min(iconScreen.Width, iconScreen.Height);
+                if (baseSize <= 0)
+                {
+                    HideBlink();
+                    return;
+                }
+                int ringDiameter = Math.Max(16, baseSize - S(2f));
+                int stroke = Math.Max(2, (int)Math.Round(2.2f * scale));
+                int badgeRadius = Math.Max(3, (int)Math.Round(3.2f * scale));
+                int badgeOutline = Math.Max(1, (int)Math.Round(1.2f * scale));
+                int pad = Math.Max(Math.Max(4, S(4f)), badgeRadius + badgeOutline + 1);
+                int side = ringDiameter + pad * 2;
+                int centerX = iconScreen.Left + iconScreen.Width / 2;
+                int centerY = iconScreen.Top + iconScreen.Height / 2;
+                uint phase = (uint)Environment.TickCount % 1100u;
+                double wave = 0.5 - 0.5 * Math.Cos(2.0 * Math.PI * phase / 1100.0);
+                int alpha = 24 + (int)Math.Round(wave * 231.0);
+                bool presented = blinkForm.Present(centerX - side / 2, centerY - side / 2, side, ringDiameter, stroke, badgeRadius, badgeOutline, alpha);
+                if (!presented)
+                {
+                    if (blinkOn)
+                    {
+                        blinkOn = false;
+                        SendDiag("blink failed");
+                    }
+                    return;
+                }
+                if (!blinkOn)
+                {
+                    blinkOn = true;
+                    SendDiag("blink on at " + centerX + "," + centerY + " side=" + side + " ring=" + ringDiameter);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (blinkOn)
+                {
+                    blinkOn = false;
+                    SendDiag("blink failed " + ex.GetType().Name);
+                }
+            }
+        }
+
+        void HideBlink()
+        {
+            if (blinkForm != null) blinkForm.HideOverlay();
+            if (blinkOn)
+            {
+                blinkOn = false;
+                SendDiag("blink off");
+            }
+        }
+
+        void DisposeBlink()
+        {
+            blinkOn = false;
+            if (blinkForm != null)
+            {
+                try { blinkForm.Dispose(); } catch { }
+                blinkForm = null;
+            }
+        }
+
         // ---- polling / hover logic ---------------------------------------
 
         void Poll()
         {
             pollTick++;
             if (pollTick % UiaRefreshTicks == 0 || (iconScreen.IsEmpty && pollTick % 3 == 0)) RefreshIcon();
+            UpdateBlink();
 
             POINT raw;
             Point cursor;
@@ -812,6 +902,17 @@ namespace DshTrayHover
             return path;
         }
 
+        void ApplyCardRegion(int width, int height)
+        {
+            if (!IsHandleCreated || width <= 0 || height <= 0) return;
+            using (GraphicsPath path = RoundedRect(new RectangleF(0, 0, width, height), S(11f)))
+            {
+                Region previous = Region;
+                Region = new Region(path);
+                if (previous != null) previous.Dispose();
+            }
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             PaintCard(e.Graphics);
@@ -899,21 +1000,279 @@ namespace DshTrayHover
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
-            if (IsHandleCreated && !dwmRounded && Width > 0 && Height > 0)
-            {
-                using (GraphicsPath path = RoundedRect(new RectangleF(0, 0, Width, Height), S(11f)))
-                {
-                    Region old = Region;
-                    Region = new Region(path);
-                    if (old != null) old.Dispose();
-                }
-            }
+            if (IsHandleCreated && Width > 0 && Height > 0) ApplyCardRegion(Width, Height);
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             timer.Stop();
+            DisposeBlink();
             base.OnFormClosed(e);
+        }
+    }
+
+    // A click-through, no-activate layered popup drawn over the DSH tray icon.
+    // Electron owns the real tray icon pixels, so the helper adds a pulsing
+    // halo and unread dot on top of it while unhandled notifications remain.
+    // Pixels are premultiplied BGRA and pushed with UpdateLayeredWindow so the
+    // halo has clean antialiased edges on both light and dark taskbars.
+    class BlinkOverlayForm : Form
+    {
+        const int WS_EX_TOPMOST = 0x00000008;
+        const int WS_EX_TRANSPARENT = 0x00000020;
+        const int WS_EX_TOOLWINDOW = 0x00000080;
+        const int WS_EX_LAYERED = 0x00080000;
+        const int WS_EX_NOACTIVATE = 0x08000000;
+        const int ULW_ALPHA = 2;
+        const byte AC_SRC_OVER = 0;
+        const byte AC_SRC_ALPHA = 1;
+        const int SW_HIDE = 0;
+        const int SW_SHOWNOACTIVATE = 4;
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct POINT { public int X; public int Y; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct SIZE { public int cx; public int cy; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct BLENDFUNCTION
+        {
+            public byte BlendOp;
+            public byte BlendFlags;
+            public byte SourceConstantAlpha;
+            public byte AlphaFormat;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct BITMAPINFOHEADER
+        {
+            public uint biSize;
+            public int biWidth;
+            public int biHeight;
+            public ushort biPlanes;
+            public ushort biBitCount;
+            public uint biCompression;
+            public uint biSizeImage;
+            public int biXPelsPerMeter;
+            public int biYPelsPerMeter;
+            public uint biClrUsed;
+            public uint biClrImportant;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct BITMAPINFO
+        {
+            public BITMAPINFOHEADER bmiHeader;
+            public uint bmiColors;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize, IntPtr hdcSrc, ref POINT pptSrc, int crKey, ref BLENDFUNCTION pblend, int dwFlags);
+        [DllImport("user32.dll")]
+        static extern IntPtr GetDC(IntPtr hwnd);
+        [DllImport("user32.dll")]
+        static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
+        [DllImport("user32.dll")]
+        static extern bool ShowWindow(IntPtr hwnd, int cmd);
+        [DllImport("gdi32.dll")]
+        static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+        [DllImport("gdi32.dll")]
+        static extern bool DeleteDC(IntPtr hdc);
+        [DllImport("gdi32.dll")]
+        static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFO pbmi, uint usage, out IntPtr bits, IntPtr section, uint offset);
+        [DllImport("gdi32.dll")]
+        static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
+        [DllImport("gdi32.dll")]
+        static extern bool DeleteObject(IntPtr obj);
+
+        IntPtr memDc = IntPtr.Zero;
+        IntPtr hBitmap = IntPtr.Zero;
+        IntPtr oldBitmap = IntPtr.Zero;
+        IntPtr pixels = IntPtr.Zero;
+        int builtSide = 0;
+        int builtRing = 0;
+        int builtStroke = 0;
+        int builtBadge = 0;
+        int builtOutline = 0;
+        bool nativeVisible = false;
+
+        public BlinkOverlayForm()
+        {
+            Text = "DSH tray reminder";
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            ControlBox = false;
+            MinimizeBox = false;
+            MaximizeBox = false;
+            AutoScaleMode = AutoScaleMode.None;
+            BackColor = Color.Black;
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE;
+                cp.Style &= ~0x00C00000;
+                return cp;
+            }
+        }
+
+        static double Clamp01(double value)
+        {
+            return value < 0.0 ? 0.0 : (value > 1.0 ? 1.0 : value);
+        }
+
+        static void Blend(ref double r, ref double g, ref double b, ref double a, double cr, double cg, double cb, double ca)
+        {
+            ca = Clamp01(ca);
+            if (ca <= 0.0) return;
+            double keep = 1.0 - ca;
+            r = cr * ca + r * keep;
+            g = cg * ca + g * keep;
+            b = cb * ca + b * keep;
+            a = ca + a * keep;
+        }
+
+        void ReleaseBitmap()
+        {
+            if (memDc != IntPtr.Zero && oldBitmap != IntPtr.Zero)
+            {
+                SelectObject(memDc, oldBitmap);
+                oldBitmap = IntPtr.Zero;
+            }
+            if (hBitmap != IntPtr.Zero)
+            {
+                DeleteObject(hBitmap);
+                hBitmap = IntPtr.Zero;
+            }
+            if (memDc != IntPtr.Zero)
+            {
+                DeleteDC(memDc);
+                memDc = IntPtr.Zero;
+            }
+            pixels = IntPtr.Zero;
+            builtSide = builtRing = builtStroke = builtBadge = builtOutline = 0;
+        }
+
+        void EnsureBitmap(int side, int ringDiameter, int stroke, int badgeRadius, int badgeOutline)
+        {
+            if (memDc != IntPtr.Zero && builtSide == side && builtRing == ringDiameter && builtStroke == stroke && builtBadge == badgeRadius && builtOutline == badgeOutline) return;
+            ReleaseBitmap();
+            memDc = CreateCompatibleDC(IntPtr.Zero);
+            if (memDc == IntPtr.Zero) return;
+            BITMAPINFO info = new BITMAPINFO();
+            info.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(BITMAPINFOHEADER));
+            info.bmiHeader.biWidth = side;
+            info.bmiHeader.biHeight = -side;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = 0; // BI_RGB
+            IntPtr data;
+            hBitmap = CreateDIBSection(memDc, ref info, 0, out data, IntPtr.Zero, 0);
+            if (hBitmap == IntPtr.Zero)
+            {
+                DeleteDC(memDc);
+                memDc = IntPtr.Zero;
+                return;
+            }
+            oldBitmap = SelectObject(memDc, hBitmap);
+            pixels = data;
+
+            int[] buffer = new int[side * side];
+            double cx = side / 2.0;
+            double cy = side / 2.0;
+            double ringR = ringDiameter / 2.0;
+            double halfStroke = stroke / 2.0;
+            double badgeCx = cx + ringR * 0.70710678;
+            double badgeCy = cy - ringR * 0.70710678;
+            double badgeOuter = badgeRadius + badgeOutline;
+            for (int y = 0; y < side; y++)
+            {
+                for (int x = 0; x < side; x++)
+                {
+                    double px = x + 0.5;
+                    double py = y + 0.5;
+                    double r = 0.0, g = 0.0, b = 0.0, a = 0.0;
+                    double dx = px - cx;
+                    double dy = py - cy;
+                    double ringDist = Math.Abs(Math.Sqrt(dx * dx + dy * dy) - ringR);
+                    double ringCoverage = Clamp01(halfStroke + 0.5 - ringDist);
+                    Blend(ref r, ref g, ref b, ref a, 1.0, 0.56, 0.02, ringCoverage);
+
+                    double bdx = px - badgeCx;
+                    double bdy = py - badgeCy;
+                    double badgeDist = Math.Sqrt(bdx * bdx + bdy * bdy);
+                    double outlineCoverage = Clamp01(badgeOuter + 0.5 - badgeDist);
+                    Blend(ref r, ref g, ref b, ref a, 1.0, 1.0, 1.0, outlineCoverage);
+                    double fillCoverage = Clamp01(badgeRadius + 0.5 - badgeDist);
+                    Blend(ref r, ref g, ref b, ref a, 1.0, 0.19, 0.13, fillCoverage);
+
+                    int alpha = (int)Math.Round(Clamp01(a) * 255.0);
+                    int red = (int)Math.Round(Clamp01(r) * 255.0);
+                    int green = (int)Math.Round(Clamp01(g) * 255.0);
+                    int blue = (int)Math.Round(Clamp01(b) * 255.0);
+                    buffer[y * side + x] = (alpha << 24) | (red << 16) | (green << 8) | blue;
+                }
+            }
+            Marshal.Copy(buffer, 0, pixels, buffer.Length);
+            builtSide = side;
+            builtRing = ringDiameter;
+            builtStroke = stroke;
+            builtBadge = badgeRadius;
+            builtOutline = badgeOutline;
+        }
+
+        public bool Present(int x, int y, int side, int ringDiameter, int stroke, int badgeRadius, int badgeOutline, int alpha)
+        {
+            if (side <= 0 || ringDiameter <= 0) return false;
+            EnsureBitmap(side, ringDiameter, stroke, badgeRadius, badgeOutline);
+            if (memDc == IntPtr.Zero) return false;
+            POINT dst;
+            dst.X = x;
+            dst.Y = y;
+            SIZE size;
+            size.cx = side;
+            size.cy = side;
+            POINT src;
+            src.X = 0;
+            src.Y = 0;
+            BLENDFUNCTION blend;
+            blend.BlendOp = AC_SRC_OVER;
+            blend.BlendFlags = 0;
+            blend.SourceConstantAlpha = (byte)Math.Max(0, Math.Min(255, alpha));
+            blend.AlphaFormat = AC_SRC_ALPHA;
+            IntPtr screenDc = GetDC(IntPtr.Zero);
+            if (screenDc == IntPtr.Zero) return false;
+            bool updated = UpdateLayeredWindow(Handle, screenDc, ref dst, ref size, memDc, ref src, 0, ref blend, ULW_ALPHA);
+            ReleaseDC(IntPtr.Zero, screenDc);
+            if (updated && !nativeVisible)
+            {
+                ShowWindow(Handle, SW_SHOWNOACTIVATE);
+                nativeVisible = true;
+            }
+            return updated;
+        }
+
+        public void HideOverlay()
+        {
+            if (!nativeVisible || !IsHandleCreated) return;
+            ShowWindow(Handle, SW_HIDE);
+            nativeVisible = false;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            try
+            {
+                if (nativeVisible && IsHandleCreated) ShowWindow(Handle, SW_HIDE);
+            }
+            catch { }
+            nativeVisible = false;
+            try { ReleaseBitmap(); }
+            catch { }
+            base.Dispose(disposing);
         }
     }
 }
