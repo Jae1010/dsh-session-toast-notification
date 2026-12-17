@@ -6,7 +6,7 @@
 
 | DSH 版本 | 状态 | 说明 |
 | --- | --- | --- |
-| 0.3.0-rc.2 | ✅ 支持 | 当前最低支持版本；静态检查与四个行为测试（harness）在当前环境全绿。 |
+| 0.3.0-rc.2 | ✅ 支持 | 当前最低支持版本；静态检查与五个行为测试（harness）在当前环境全绿。 |
 | 0.3.0-rc.2 之前 | ❌ 不兼容 | 不再支持；安装时会按 `engines.dsh` 拒绝。 |
 
 `package.json` 里声明了 `engines.dsh = ">=0.3.0-rc.2"` 与 `dsh.compatibility.dshReleases`，安装时会按这个校验；更早的 DSH 版本会被拒绝。
@@ -22,7 +22,7 @@
 | goal 抑制 | `session/event` 的 `goal/change` | 宿主侧事件 |
 | 会话标题 | `ctx.sessionTitle.get(session).title` | 宿主服务 |
 | 自己起 HTTP 路由 | `ctx.webServer.register({ kind: 'prefix', path })` | 宿主服务 |
-| 读/改设置、领取待办、请示音效 | 插件自己的 `/settings`、`/pending`、`/decide`、`/inbox`、`/sound` 路由 | 插件内 |
+| 读/改设置、领取待办、请示音效、读托盘队列 | 插件自己的 `/settings`、`/pending`、`/decide`、`/inbox`、`/sound`、`/tray` 路由 | 插件内 |
 | 设置面板 | `plugins.bundle.config`、`settings.section`、`settings.section.icon` | 客户端槽位 |
 | 当前在看哪个会话 | `conversation.session.header.utilities`（session 作用域槽位，注入 `sessionId`） | 客户端槽位 |
 | 从通知答题/审批 | `uiSession.sessionStatus` 快照里的 `pendingInteraction`，调 `pending.answer(...)` | 客户端服务 |
@@ -32,7 +32,7 @@
 
 | 平台 | 状态 | 能力 |
 | --- | --- | --- |
-| Windows 10 / 11 | ✅ 完整 | WinRT Toast（三行文字 + 最多 3 个按钮）、MCI 播 mp3/wav（含音量）、`FlashWindowEx` 任务栏闪烁、`dsh-session-toast:` 协议点击回调。 |
+| Windows 10 / 11 | ✅ 完整 | WinRT Toast（三行文字 + 最多 3 个按钮）、MCI 播 mp3/wav（含音量）、`FlashWindowEx` 任务栏闪烁、`dsh-session-toast:` 协议点击回调；悬停系统托盘图标看未处理通知（WinForms + UI Automation 助手，首次用系统自带 .NET Framework 4 `csc.exe` 编译到 `%DSH_HOME%\session-toast\tray-hover\`）。 |
 | macOS 14+ | 🧪 beta | 只做简单提醒：通知由页面用系统 `Notification` 显示、页面不在时退回 `osascript`；声音走 `/System/Library/Sounds/*.aiff` 与 `afplay`；**没有按钮、没有任务栏闪烁**。代码写完了、逻辑在 harness 里跑过，但没有在真 Mac 上验证过，功能可能不正常。 |
 | Linux | ❌ 未实现 | 宿主本身能跑，但插件里的通知、音频、协议注册全是 Windows/macOS 的实现。 |
 
@@ -45,5 +45,6 @@
 3. 让它跑完一轮对话——右下角应出现三行通知（状态·标题 / 耗时·目录 / 结尾摘要）。
 4. 触发一次提问（让 Agent 问你一个问题）——通知上应出现选项按钮，点一个，应用里的卡片应自动被作答。
 5. 触发一次工具授权——通知上应有「允许一次 / 拒绝」两个按钮（和卡片一致）。
+6. 让弹窗自己消失（等过 `toastSeconds`）但先别回该会话，然后把鼠标移到系统托盘的 DSH 图标上——应展开卡片并列出刚才的通知；点底部「暂不处理」收起，鼠标离开图标后再悬停仍能看到；点一条应跳回对应会话，跳转成功或切回该会话后该会话条目不再出现。开关在 插件页面 →「悬停托盘图标显示未处理会话」。
 
 第 4、5 步失败但第 3 步正常，通常是宿主的审计事件改名或审计覆盖范围变了；这时打开 `cordis.patch.yml` 里的 `debug: true`，日志会写到 `%TEMP%\dsh-session-toast.log`，里面每次 `notify` 都会打印它看到的事件与生成的文本。

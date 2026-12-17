@@ -27,6 +27,9 @@
         replyInToast: true
         # Click a notification to jump back to that conversation.
         clickToOpen: true
+        # Windows: hover DSH's notification-area icon to list unprocessed
+        # notifications (newest first); click a row to open its conversation.
+        trayHover: true
         # Stay quiet only for the conversation you are currently looking at;
         # other conversations still notify.
         respectFocus: true
@@ -56,5 +59,4 @@
         # It stays a config key so tests can exercise the macOS path elsewhere.
         # platform: darwin
         debug: false
-
 

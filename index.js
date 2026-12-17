@@ -7,8 +7,9 @@
 // working directory and turn outcome so parallel sessions stay
 // distinguishable, and clicking one jumps straight back to that session.
 
-import { spawn } from 'node:child_process'
-import { existsSync, readFileSync, watch } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, watch } from 'node:fs'
 import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -20,6 +21,7 @@ const WSCRIPT = 'C:\\Windows\\System32\\wscript.exe'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const TOAST_SCRIPT = join(HERE, 'toast.ps1')
 const JUMP_SCRIPT = join(HERE, 'jump.ps1')
+const TRAY_HELPER_SOURCE = join(HERE, 'tray-hover.cs')
 // A URL handler starts from Explorer, where a console program flashes a black
 // window before it manages to hide itself. wscript is a GUI process, so it can
 // start PowerShell hidden and the click stays silent.
@@ -108,6 +110,8 @@ const NOTIFY_LINES = 3
 const QUESTION_LABEL_LIMIT = 12
 /** Upper bound on remembered per-session state before the oldest entries go. */
 const STATE_LIMIT = 200
+/** Most unhandled entries kept for the tray hover card. */
+const TRAY_LIMIT = 60
 
 const DEFAULTS = {
   appId: 'com.deepseek.dsh',
@@ -159,6 +163,8 @@ const DEFAULTS = {
   /** Extra sounds named by the user, `{ name: 'C:\\path\\sound.wav' }`. */
   customSounds: {},
   clickToOpen: true,
+  /** Hovering the DSH tray icon lists unhandled notifications. */
+  trayHover: true,
   minDurationMs: 0,
   debug: false,
   debugLog: join(tmpdir(), 'dsh-session-toast.log'),
@@ -238,6 +244,7 @@ const STRINGS = {
     previewDetail: '会话事件弹窗提醒 · 设置',
     duration: (text) => `耗时 ${text}`,
     folder: (text) => `目录 ${text}`,
+    dismiss: '暂不处理',
   },
   en: {
     completed: '✅ Session finished',
@@ -264,6 +271,7 @@ const STRINGS = {
     previewDetail: 'Session toast · settings',
     duration: (text) => `took ${text}`,
     folder: (text) => `in ${text}`,
+    dismiss: 'Dismiss for now',
   },
 }
 
@@ -291,7 +299,7 @@ export function apply(ctx, config) {
   // place a user is expected to change them, and it must take effect at once.
   /** Keys the settings panel owns and may persist. */
   const PANEL_KEYS = [
-    'notifyTurn', 'notifyQuestions', 'notifyApprovals', 'flashTaskbar', 'clickToOpen',
+    'notifyTurn', 'notifyQuestions', 'notifyApprovals', 'flashTaskbar', 'clickToOpen', 'trayHover',
     'respectFocus', 'replyInToast', 'suppressWhileGoal',
     'soundComplete', 'soundQuestion', 'soundApproval', 'customSounds',
     'volumeComplete', 'volumeQuestion', 'volumeApproval',
@@ -302,7 +310,7 @@ export function apply(ctx, config) {
   const SOUND_KEYS = new Set(['soundComplete', 'soundQuestion', 'soundApproval'])
   /** Panel keys that hold a switch. */
   const BOOL_KEYS = new Set([
-    'notifyTurn', 'notifyQuestions', 'notifyApprovals', 'flashTaskbar', 'clickToOpen',
+    'notifyTurn', 'notifyQuestions', 'notifyApprovals', 'flashTaskbar', 'clickToOpen', 'trayHover',
     'respectFocus', 'replyInToast', 'suppressWhileGoal',
   ])
   /** Panel keys that hold a playback level from 0 to 100. */
@@ -323,6 +331,11 @@ export function apply(ctx, config) {
   // to keep the conversation already on screen from chiming at itself; every
   // other session still gets its toast.
   const presence = { sessionId: '', focused: false, at: 0 }
+  /** Unhandled notifications shown by the Windows tray hover card. */
+  const trayPending = []
+  let traySeq = 0
+  let trayHelper = null
+  let trayHelperBrokenAt = 0
 
   // macOS has no equivalent of a WinRT toast a plain process may post, so the
   // notification travels to the page first: there it is a real notification
@@ -336,6 +349,7 @@ export function apply(ctx, config) {
     presence.sessionId = id
     presence.focused = body?.focused === true
     presence.at = Date.now()
+    if (presence.focused && id) clearTraySession(id)
     report(`presence session=${id || 'none'} focused=${presence.focused}`)
   }
 
@@ -478,8 +492,10 @@ export function apply(ctx, config) {
     if (Object.keys(picked).length === 0) return false
     Object.assign(store, picked)
     mergeStore(picked)
+    if (picked.trayHover === false) trayPending.length = 0
     await writeStore(store)
     report(`settings ${JSON.stringify(picked)}`)
+    syncTrayHelper()
     return true
   }
 
@@ -673,8 +689,9 @@ export function apply(ctx, config) {
       && clicksAnswerable(list)
       ? questionActions(callId, list, 0)
       : []
-    notify('question', sessionId, questionLines(session, agent, list, 0), settings.soundQuestion,
-      actions.length > 0 ? { actions } : undefined)
+    const extra = callId ? { trayKey: `question:${callId}` } : undefined
+    if (extra && actions.length > 0) extra.actions = actions
+    notify('question', sessionId, questionLines(session, agent, list, 0), settings.soundQuestion, extra)
   }
 
   /**
@@ -704,6 +721,261 @@ export function apply(ctx, config) {
     const detail = [String(toolName || ''), String(reason || '')].filter(Boolean).join(' · ')
     if (detail) lines.push(truncate(clean(detail), SNIPPET_LIMIT))
     return lines
+  }
+
+  // ---- tray hover card ---------------------------------------------------
+
+  /** Title / status / preview for one row, derived from the toast's own lines. */
+  function trayDisplay(kind, lines) {
+    const tidy = (value) => String(value || '')
+      .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+      // The tray card is painted with GDI+ text, which has no colour emoji;
+      // strip pictographs so status words stay readable instead of tofu boxes.
+      .replace(/[\p{Extended_Pictographic}\uFE0F\u200D]+/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+    const list = (Array.isArray(lines) ? lines : []).map(tidy).filter(Boolean)
+    const head = list[0] || ''
+    const sep = head.indexOf(' · ')
+    const fallback = kind === 'question'
+      ? strings.question
+      : kind === 'approval' ? strings.approval : strings.finished
+    const status = (tidy(sep > 0 ? head.slice(0, sep) : fallback) || strings.finished).slice(0, 40)
+    const title = ((sep > 0 ? head.slice(sep + 3) : strings.untitled).trim() || strings.untitled).slice(0, 80)
+    const detail = list.slice(1).join(' · ').slice(0, 240)
+    return { title, status, detail }
+  }
+
+  function trayRows() {
+    return trayPending.slice()
+      .sort((a, b) => b.seq - a.seq)
+      .map((entry) => ({
+        id: String(entry.id),
+        sessionId: entry.sessionId,
+        kind: entry.kind,
+        title: entry.title,
+        status: entry.status,
+        detail: entry.detail,
+        at: new Date(entry.at).toISOString(),
+      }))
+  }
+
+  function removeTrayWhere(predicate) {
+    let removed = false
+    for (let index = trayPending.length - 1; index >= 0; index -= 1) {
+      if (predicate(trayPending[index])) {
+        trayPending.splice(index, 1)
+        removed = true
+      }
+    }
+    return removed
+  }
+
+  function removeTrayKey(key) {
+    if (!key) return
+    if (removeTrayWhere((entry) => entry.key === key)) syncTrayHelper()
+  }
+
+  function clearTraySession(sessionId) {
+    const id = String(sessionId || '')
+    if (!id) return
+    if (removeTrayWhere((entry) => entry.sessionId === id)) {
+      report(`tray cleared session=${id}`)
+      syncTrayHelper()
+    }
+  }
+
+  /** A click that really landed consumes its notification (jump, answer, approval). */
+  function resolveTrayFromAck(acked) {
+    if (!acked || acked.ok !== true) return
+    const action = String(acked.action || '')
+    const call = String(acked.call || '')
+    if (action === 'answer' && call) {
+      // A batch is answered one question at a time: its page reports the
+      // in-between clicks with an error ("next question") and the toast step
+      // is now showing the next question under the same key. Only the final,
+      // error-free answer consumes the row.
+      if (!acked.error) removeTrayKey(`question:${call}`)
+      return
+    }
+    if ((action === 'allow' || action === 'allow-session' || action === 'deny') && call) {
+      removeTrayKey(`approval:${call}`)
+      return
+    }
+    const sessionId = String(acked.sessionId || '')
+    if (sessionId) clearTraySession(sessionId)
+  }
+
+  /** Remember a notification for the tray hover card until it is handled or viewed. */
+  function recordTray(kind, sessionId, lines, extra) {
+    if (settings.trayHover === false) return
+    const id = String(sessionId || '')
+    const key = typeof extra?.trayKey === 'string' ? extra.trayKey : ''
+    const display = trayDisplay(kind, lines)
+    const at = Date.now()
+    if (key) {
+      const old = trayPending.find((entry) => entry.key === key)
+      if (old) {
+        // The same request moved to a new question step (or was asked again):
+        // its content is fresh, so it counts as the newest row again.
+        Object.assign(old, display, { kind, sessionId: id, at, seq: ++traySeq })
+        syncTrayHelper()
+        return
+      }
+    }
+    const seq = ++traySeq
+    trayPending.push({
+      key: key || `seq:${seq}`,
+      id: seq,
+      seq,
+      at,
+      kind,
+      sessionId: id,
+      ...display,
+    })
+    while (trayPending.length > TRAY_LIMIT) trayPending.shift()
+    syncTrayHelper()
+  }
+
+  function stopTrayHelper() {
+    const child = trayHelper
+    trayHelper = null
+    if (!child) return
+    try { child.stdin?.end() } catch { /* already gone */ }
+    try { child.kill() } catch { /* already gone */ }
+  }
+
+  function ensureTrayHelper() {
+    if (isMac || settings.trayHover === false || process.env.DSH_SESSION_TOAST_NO_TRAY_HELPER === '1') return null
+    if (trayHelper && trayHelper.exitCode === null) return trayHelper
+    if (Date.now() - trayHelperBrokenAt < 5_000) return null
+    if (!existsSync(TRAY_HELPER_SOURCE)) {
+      trayHelperBrokenAt = Date.now()
+      report(`tray helper source missing at ${TRAY_HELPER_SOURCE}`)
+      return null
+    }
+    const dir = join(dirname(STORE_FILE), 'tray-hover')
+    const framework = 'C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319'
+    try {
+      mkdirSync(dir, { recursive: true })
+      const hash = createHash('sha1').update(readFileSync(TRAY_HELPER_SOURCE)).digest('hex').slice(0, 12)
+      const exe = join(dir, `tray-hover-${hash}.exe`)
+      if (!existsSync(exe)) {
+        const csc = join(framework, 'csc.exe')
+        if (!existsSync(csc)) {
+          trayHelperBrokenAt = Date.now()
+          report(`tray helper compile skipped: csc.exe missing at ${csc}`)
+          return null
+        }
+        const libs = [
+          'mscorlib.dll', 'System.dll', 'System.Core.dll', 'System.Drawing.dll',
+          'System.Windows.Forms.dll', 'System.Web.Extensions.dll',
+          'WPF\\UIAutomationClient.dll', 'WPF\\UIAutomationTypes.dll', 'WPF\\WindowsBase.dll',
+        ]
+        const built = spawnSync(csc, [
+          '/nologo', '/nostdlib+', '/noconfig', '/target:winexe', '/optimize+',
+          `/out:${exe}`,
+          ...libs.map((name) => `/reference:${join(framework, name)}`),
+          TRAY_HELPER_SOURCE,
+        ], { encoding: 'utf8', windowsHide: true })
+        if (built.error || built.status !== 0 || !existsSync(exe)) {
+          trayHelperBrokenAt = Date.now()
+          report(`tray helper compile failed status=${built.status ?? '-'} ${String(built.error ? describeError(built.error) : built.stderr || built.stdout || '').trim().slice(0, 400)}`)
+          return null
+        }
+      }
+      const child = spawn(exe, [], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+      trayHelper = child
+      let buffered = ''
+      child.stdout?.setEncoding('utf8')
+      child.stdout?.on('data', (chunk) => {
+        buffered += chunk
+        let cut = buffered.indexOf('\n')
+        while (cut >= 0) {
+          const line = buffered.slice(0, cut).trim()
+          buffered = buffered.slice(cut + 1)
+          const message = parseJson(line)
+          if (message?.type === 'open' && typeof message.sessionId === 'string') {
+            openTraySession(message.sessionId)
+          } else if (message?.type === 'diag' && typeof message.text === 'string') {
+            report(`tray helper ${message.text.slice(0, 200)}`)
+          }
+          cut = buffered.indexOf('\n')
+        }
+        if (buffered.length > 16_384) buffered = ''
+      })
+      let lastStderrAt = 0
+      child.stderr?.setEncoding('utf8')
+      child.stderr?.on('data', (chunk) => {
+        const now = Date.now()
+        if (now - lastStderrAt < 5_000) return
+        lastStderrAt = now
+        report(`tray helper stderr ${String(chunk).trim().slice(0, 300)}`)
+      })
+      child.stdin?.on('error', (error) => {
+        report(`tray helper stdin ${describeError(error)}`)
+      })
+      child.on('error', (error) => {
+        if (trayHelper === child) trayHelper = null
+        report(`tray helper failed ${describeError(error)}`)
+      })
+      child.on('exit', (code, signal) => {
+        if (trayHelper === child) trayHelper = null
+        if (settings.trayHover !== false) {
+          report(`tray helper exited code=${code ?? '-'} signal=${signal || '-'}`)
+        }
+      })
+      return child
+    } catch (error) {
+      trayHelperBrokenAt = Date.now()
+      report(`tray helper start failed ${describeError(error)}`)
+      return null
+    }
+  }
+
+  function syncTrayHelper() {
+    if (isMac || settings.trayHover === false || process.env.DSH_SESSION_TOAST_NO_TRAY_HELPER === '1') {
+      stopTrayHelper()
+      return
+    }
+    if (trayPending.length === 0 && !trayHelper) return
+    const child = ensureTrayHelper()
+    if (!child || !child.stdin || child.stdin.destroyed || !child.stdin.writable) return
+    const state = {
+      type: 'state',
+      items: trayRows(),
+      labels: {
+        dismiss: strings.dismiss,
+        untitled: strings.untitled,
+        trayName: process.env.DSH_SESSION_TOAST_TRAY_NAME || 'DeepSeek Harness',
+      },
+    }
+    try {
+      child.stdin.write(`${JSON.stringify(state)}\n`)
+    } catch (error) {
+      report(`tray helper write failed ${describeError(error)}`)
+    }
+  }
+
+  /** The card only names a session; the launcher exercises the same jump path as a toast click. */
+  function openTraySession(sessionId) {
+    const id = String(sessionId || '')
+    if (!id) return
+    report(`tray open session=${id}`)
+    if (!existsSync(LAUNCH_SCRIPT) || !existsSync(WSCRIPT)) {
+      report('tray open skipped: launcher missing')
+      return
+    }
+    try {
+      const child = spawn(WSCRIPT, ['//B', '//Nologo', LAUNCH_SCRIPT, `${PROTOCOL}:?session=${encodeURIComponent(id)}`], {
+        windowsHide: true,
+        stdio: 'ignore',
+      })
+      child.on('error', (error) => report(`tray open failed ${describeError(error)}`))
+      child.unref?.()
+    } catch (error) {
+      report(`tray open failed ${describeError(error)}`)
+    }
   }
 
   function notifyApproval(session, agent, toolName, reason, extra) {
@@ -913,7 +1185,8 @@ export function apply(ctx, config) {
     // notification and the app keeps the request. macOS never has buttons, so
     // there is nothing to wait for there either.
     if (isMac || settings.replyInToast === false || !callId) {
-      notifyApproval(session, agent, toolName, reason)
+      const extra = callId ? { trayKey: `approval:${callId}` } : undefined
+      notifyApproval(session, agent, toolName, reason, extra)
       return next()
     }
 
@@ -959,7 +1232,10 @@ export function apply(ctx, config) {
         },
       })
 
-      notifyApproval(session, agent, toolName, reason, { actions: approvalActions(callId) })
+      notifyApproval(session, agent, toolName, reason, {
+        actions: approvalActions(callId),
+        trayKey: `approval:${callId}`,
+      })
     }).then((outcome) => (outcome === 'delegate' ? next() : outcome))
   })
 
@@ -989,6 +1265,8 @@ export function apply(ctx, config) {
     preview,
     pick: pickSoundFile,
     presence: updatePresence,
+    tray: () => trayRows(),
+    resolveAck: resolveTrayFromAck,
     /** The composer bell: read or flip the per-session sound/toast switches. */
     sessionMute: (body) => {
       const id = String(body?.sessionId || '')
@@ -1015,8 +1293,9 @@ export function apply(ctx, config) {
       const actions = settings.replyInToast !== false && settings.clickToOpen !== false
         ? questionActions(callId, card.items, step)
         : []
-      notify('question', card.sessionId, card.linesFor(step), settings.soundQuestion,
-        actions.length > 0 ? { actions } : undefined)
+      const extra = { trayKey: `question:${callId}` }
+      if (actions.length > 0) extra.actions = actions
+      notify('question', card.sessionId, card.linesFor(step), settings.soundQuestion, extra)
       return true
     },
     /** Resolve one claimed approval; false means it already expired. */
@@ -1067,6 +1346,11 @@ export function apply(ctx, config) {
     })
   } catch (error) {
     report(`webServer unavailable ${describeError(error)}`)
+  }
+  try {
+    ctx.effect?.(() => () => stopTrayHelper())
+  } catch (error) {
+    report(`tray effect unavailable ${describeError(error)}`)
   }
 
   /**
@@ -1254,6 +1538,7 @@ export function apply(ctx, config) {
       deliverMac(item)
       return
     }
+    recordTray(kind, id, texts, extra)
     const staySeconds = toastSeconds()
     const hasActions = Array.isArray(extra?.actions) && extra.actions.length > 0
     const payload = {
@@ -1475,7 +1760,7 @@ async function writeStore(values) {
  * Loopback callers only.
  */
 function createClickHandler(bridge) {
-  const { report, panel, preview, pick, presence, decide, inbox, claim, sound, step, sessionMute } = bridge
+  const { report, panel, preview, pick, presence, tray, resolveAck, decide, inbox, claim, sound, step, sessionMute } = bridge
 
   return async function handler(req, res) {
     try {
@@ -1567,10 +1852,19 @@ function createClickHandler(bridge) {
         const acked = parseJson(text)
         // Only a page that really opened the session takes the click out of
         // circulation; a failed attempt leaves it for another window.
-        if (acked && acked.ok === true) settleClick()
+        if (acked && acked.ok === true) {
+          settleClick()
+          resolveAck?.(acked)
+        }
         report(`ack ${text || '(empty)'}`)
         res.statusCode = 204
         res.end()
+        return
+      }
+
+      // The Windows tray hover card asks for the unhandled notifications.
+      if (url.startsWith(`${ROUTE}/tray`) && req.method === 'GET') {
+        sendJson(res, 200, { ok: true, version: PACKAGE_VERSION, items: tray?.() || [] })
         return
       }
 

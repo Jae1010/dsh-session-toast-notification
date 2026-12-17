@@ -1,0 +1,919 @@
+// DSH session-toast tray helper (Windows only).
+//
+// A tiny WinForms process with no taskbar button of its own. The host plugin
+// keeps it fed over stdin with the unhandled notifications (newest first).
+// It watches the DSH tray icon with UI Automation; hovering that icon shows a
+// small card listing the queued notifications. Clicking a row asks the host
+// to open that session; clicking the footer hides the card until the mouse
+// leaves the icon ("dismiss for now", like WeChat's "not now" action).
+//
+// Links: System.Windows.Forms, System.Drawing, System.Web.Extensions,
+// UIAutomationClient, UIAutomationTypes, WindowsBase. ASCII only: csc on a
+// non-UTF-8 code page would otherwise read the source wrongly.
+
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Automation;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace DshTrayHover
+{
+    static class Program
+    {
+        [DllImport("user32.dll")]
+        static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+        [DllImport("user32.dll")]
+        static extern bool SetProcessDPIAware();
+
+        [STAThread]
+        static void Main(string[] args)
+        {
+            try { SetProcessDpiAwarenessContext(new IntPtr(-4)); }
+            catch { try { SetProcessDPIAware(); } catch { } }
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            string previewPath = args.Length >= 2 && args[0] == "--render" ? args[1] : "";
+            PopupForm form = new PopupForm(previewPath);
+            IntPtr unused = form.Handle; // create the window before the reader starts
+            Thread reader = new Thread(delegate() { ReadLoop(form); });
+            reader.IsBackground = true;
+            reader.Start();
+            Application.Run();
+        }
+
+        static void ReadLoop(PopupForm form)
+        {
+            try
+            {
+                StreamReader stdin = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
+                string line;
+                while ((line = stdin.ReadLine()) != null)
+                {
+                    if (line.Trim().Length == 0) continue;
+                    string text = line;
+                    try { form.BeginInvoke((Action)(delegate() { form.ApplyJson(text); })); }
+                    catch { }
+                }
+            }
+            catch { }
+            // Host closed the pipe (process exiting or plugin disposed).
+            try { form.BeginInvoke((Action)(delegate() { form.ExitNow(); })); }
+            catch { }
+        }
+    }
+
+    class TrayItem
+    {
+        public string Id = "";
+        public string SessionId = "";
+        public string Kind = "";
+        public string Title = "";
+        public string Status = "";
+        public string Detail = "";
+    }
+
+    class PopupForm : Form
+    {
+        const int MaxVisibleRows = 6;
+        const int PollTickMs = 100;
+        const int UiaRefreshTicks = 12;
+        const int HoverGraceMs = 450;
+        const int WM_MOUSEWHEEL = 0x020A;
+        const uint SWP_NOACTIVATE = 0x0010;
+        const uint SWP_NOZORDER = 0x0004;
+        const uint SWP_NOOWNERZORDER = 0x0200;
+        const uint SWP_SHOWWINDOW = 0x0040;
+
+        [DllImport("user32.dll")]
+        static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        [DllImport("user32.dll")]
+        static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint flags);
+        [DllImport("user32.dll")]
+        static extern bool GetCursorPos(out POINT point);
+        [DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr FindWindow(string cls, string title);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern int GetClassName(IntPtr hwnd, StringBuilder buffer, int capacity);
+        delegate bool EnumProc(IntPtr hwnd, IntPtr param);
+        [DllImport("user32.dll")]
+        static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr param);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct POINT { public int X; public int Y; }
+
+        readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
+        readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+        readonly StreamWriter output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false));
+        readonly object outputLock = new object();
+        readonly string previewPath = "";
+
+        List<TrayItem> items = new List<TrayItem>();
+        string labelDismiss = "Dismiss for now";
+        string labelUntitled = "Untitled session";
+        string trayName = "DeepSeek Harness";
+
+        bool shown = false;
+        bool suppressUntilLeave = false;
+        bool dwmRounded = false;
+        bool themeDark = false;
+        int topIndex = 0;
+        int hoverRow = -1;
+        bool hoverFooter = false;
+        int pollTick = 0;
+        Rectangle iconScreen = Rectangle.Empty;
+        Rectangle lastReportedIcon = Rectangle.Empty;
+        string foundTrayClass = "";
+        string foundTrayName = "";
+        Rectangle popupScreen = Rectangle.Empty;
+        DateTime outsideSince = DateTime.MinValue;
+
+        float scale = 1f;
+        int pad, rowH, footerH, visibleRows, listTop, listH, footerTop, totalH, cardW;
+
+        bool draggingThumb = false;
+        int dragOffset = 0;
+        Rectangle dragTrack = Rectangle.Empty;
+        Rectangle dragThumb = Rectangle.Empty;
+
+        Font titleFont, previewFont, footerFont;
+        readonly StringFormat fmtTitle = new StringFormat(StringFormatFlags.NoWrap);
+        readonly StringFormat fmtPreview = new StringFormat(StringFormatFlags.LineLimit);
+        readonly StringFormat fmtOne = new StringFormat(StringFormatFlags.NoWrap);
+
+        Color colorBg, colorTitle, colorPreview, colorFooter, colorDivider, colorBorder, colorHover, colorTrack, colorThumb;
+
+        public PopupForm(string previewPath)
+        {
+            this.previewPath = previewPath ?? "";
+            Text = "DSH tray notifications";
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = true;
+            ControlBox = false;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            AutoScaleMode = AutoScaleMode.None;
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            fmtTitle.Trimming = StringTrimming.EllipsisCharacter;
+            fmtTitle.FormatFlags |= StringFormatFlags.NoClip;
+            fmtPreview.Trimming = StringTrimming.EllipsisCharacter;
+            fmtPreview.FormatFlags |= StringFormatFlags.NoClip;
+            fmtOne.Trimming = StringTrimming.EllipsisCharacter;
+            fmtOne.Alignment = StringAlignment.Far;
+            fmtOne.FormatFlags |= StringFormatFlags.NoClip;
+
+            timer.Interval = PollTickMs;
+            timer.Tick += delegate(object sender, EventArgs args) { Poll(); };
+            timer.Start();
+            output.AutoFlush = true;
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x00000080; // WS_EX_TOOLWINDOW: no taskbar button
+                cp.ExStyle |= 0x00000008; // WS_EX_TOPMOST
+                cp.ClassStyle |= 0x00020000; // CS_DROPSHADOW (used when DWM rounding is not)
+                cp.Style &= ~0x00C00000; // no caption
+                return cp;
+            }
+        }
+
+        int S(float logical)
+        {
+            return (int)Math.Round(logical * scale);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
+            {
+                float dpi = g.DpiX;
+                if (dpi < 72f) dpi = 96f;
+                scale = dpi / 96f;
+            }
+            int rounded = 2; // DWMWCP_ROUND
+            try
+            {
+                dwmRounded = DwmSetWindowAttribute(Handle, 33, ref rounded, 4) == 0;
+            }
+            catch { dwmRounded = false; }
+            BuildFonts();
+            ApplyTheme(true);
+        }
+
+        void BuildFonts()
+        {
+            string family = "Microsoft YaHei UI";
+            try { using (FontFamily probe = new FontFamily(family)) { } }
+            catch { family = SystemFonts.MessageBoxFont.Name; }
+            titleFont = new Font(family, 10.5f, FontStyle.Bold, GraphicsUnit.Point);
+            previewFont = new Font(family, 9f, FontStyle.Regular, GraphicsUnit.Point);
+            footerFont = new Font(family, 9.5f, FontStyle.Regular, GraphicsUnit.Point);
+        }
+
+        void ApplyTheme(bool force)
+        {
+            bool dark = false;
+            try
+            {
+                object value = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1);
+                if (value is int) dark = (int)value == 0;
+            }
+            catch { dark = false; }
+            if (!force && dark == themeDark) return;
+            themeDark = dark;
+            if (dark)
+            {
+                colorBg = Color.FromArgb(255, 43, 44, 48);
+                colorTitle = Color.FromArgb(255, 244, 244, 246);
+                colorPreview = Color.FromArgb(255, 174, 176, 184);
+                colorFooter = Color.FromArgb(255, 126, 170, 224);
+                colorDivider = Color.FromArgb(255, 66, 68, 74);
+                colorBorder = Color.FromArgb(255, 76, 78, 86);
+                colorHover = Color.FromArgb(255, 59, 61, 67);
+                colorTrack = Color.FromArgb(255, 62, 64, 70);
+                colorThumb = Color.FromArgb(255, 108, 111, 120);
+            }
+            else
+            {
+                colorBg = Color.FromArgb(255, 248, 248, 250);
+                colorTitle = Color.FromArgb(255, 30, 31, 34);
+                colorPreview = Color.FromArgb(255, 112, 114, 122);
+                colorFooter = Color.FromArgb(255, 65, 107, 158);
+                colorDivider = Color.FromArgb(255, 220, 221, 226);
+                colorBorder = Color.FromArgb(255, 212, 213, 219);
+                colorHover = Color.FromArgb(255, 235, 237, 241);
+                colorTrack = Color.FromArgb(255, 228, 229, 234);
+                colorThumb = Color.FromArgb(255, 183, 186, 194);
+            }
+        }
+
+        void SetTop(int value)
+        {
+            int maxTop = Math.Max(0, items.Count - MaxVisibleRows);
+            value = Math.Max(0, Math.Min(maxTop, value));
+            if (value == topIndex) return;
+            topIndex = value;
+            InvalidateRowArea();
+        }
+
+        // ---- stdin bridge -------------------------------------------------
+
+        static string MapString(Dictionary<string, object> map, string key, string fallback)
+        {
+            object value;
+            if (map.TryGetValue(key, out value) && value is string) return (string)value;
+            return fallback;
+        }
+
+        public void ApplyJson(string line)
+        {
+            Dictionary<string, object> message;
+            try { message = serializer.Deserialize<Dictionary<string, object>>(line); }
+            catch { return; }
+            if (message == null) return;
+            if (MapString(message, "type", "") != "state") return;
+
+            Dictionary<string, object> labels = null;
+            object rawLabels;
+            if (message.TryGetValue("labels", out rawLabels)) labels = rawLabels as Dictionary<string, object>;
+            if (labels != null)
+            {
+                labelDismiss = MapString(labels, "dismiss", labelDismiss);
+                labelUntitled = MapString(labels, "untitled", labelUntitled);
+                trayName = MapString(labels, "trayName", trayName);
+            }
+
+            List<TrayItem> next = new List<TrayItem>();
+            object rawItems;
+            if (message.TryGetValue("items", out rawItems))
+            {
+                IEnumerable list = rawItems as IEnumerable;
+                if (list != null && !(rawItems is string))
+                {
+                    foreach (object entry in list)
+                    {
+                        Dictionary<string, object> map = entry as Dictionary<string, object>;
+                        if (map == null) continue;
+                        TrayItem item = new TrayItem();
+                        item.Id = MapString(map, "id", "");
+                        item.SessionId = MapString(map, "sessionId", "");
+                        item.Kind = MapString(map, "kind", "");
+                        item.Title = MapString(map, "title", "");
+                        item.Status = MapString(map, "status", "");
+                        item.Detail = MapString(map, "detail", "");
+                        next.Add(item);
+                    }
+                }
+            }
+            items = next;
+            topIndex = Math.Min(topIndex, Math.Max(0, items.Count - MaxVisibleRows));
+            if (items.Count == 0)
+            {
+                HidePopup();
+                Invalidate();
+                return;
+            }
+            if (!string.IsNullOrEmpty(previewPath))
+            {
+                // Test-only render: draw the same card to a PNG without needing a real hover.
+                iconScreen = new Rectangle(200, 200, 48, 48);
+                topIndex = 0;
+                ApplyTheme(true);
+                ShowPopup();
+                RenderPreview();
+                ExitNow();
+                return;
+            }
+            if (shown)
+            {
+                LayoutPopup();
+                Invalidate();
+            }
+        }
+
+        public void ExitNow()
+        {
+            timer.Stop();
+            HidePopup();
+            Close();
+            Application.ExitThread();
+        }
+
+        void SendOpen(string sessionId)
+        {
+            if (string.IsNullOrEmpty(sessionId)) return;
+            Dictionary<string, object> message = new Dictionary<string, object>();
+            message["type"] = "open";
+            message["sessionId"] = sessionId;
+            try
+            {
+                lock (outputLock) output.WriteLine(serializer.Serialize(message));
+            }
+            catch { }
+        }
+
+        void SendDiag(string text)
+        {
+            try
+            {
+                Dictionary<string, object> message = new Dictionary<string, object>();
+                message["type"] = "diag";
+                message["text"] = text;
+                lock (outputLock) output.WriteLine(serializer.Serialize(message));
+            }
+            catch { }
+        }
+
+        void RenderPreview()
+        {
+            try
+            {
+                int w = Math.Max(1, Width);
+                int h = Math.Max(1, Height);
+                using (Bitmap bitmap = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+                {
+                    using (Graphics g = Graphics.FromImage(bitmap))
+                    {
+                        g.Clear(Color.Transparent);
+                        PaintCard(g);
+                    }
+                    bitmap.Save(previewPath, ImageFormat.Png);
+                }
+            }
+            catch { }
+        }
+
+        // ---- tray icon discovery -----------------------------------------
+
+        Rectangle FindTrayIcon()
+        {
+            try
+            {
+                foundTrayClass = "";
+                foundTrayName = "";
+                IntPtr tray = FindWindow("Shell_TrayWnd", null);
+                if (tray == IntPtr.Zero) return Rectangle.Empty;
+                List<IntPtr> scopes = new List<IntPtr>();
+                EnumChildWindows(tray, delegate(IntPtr hwnd, IntPtr param)
+                {
+                    try
+                    {
+                        StringBuilder sb = new StringBuilder(128);
+                        GetClassName(hwnd, sb, 128);
+                        if (sb.ToString() == "Windows.UI.Input.InputSite.WindowClass") scopes.Add(hwnd);
+                    }
+                    catch { }
+                    return true;
+                }, IntPtr.Zero);
+                // Windows 10 keeps tray icons in a classic toolbar; Windows 11
+                // exposes them under the XAML input site. Both are scoped, quick
+                // subtrees: never search the whole desktop (that hangs for long).
+                IntPtr notify = FindWindowEx(tray, IntPtr.Zero, "TrayNotifyWnd", null);
+                IntPtr pager = FindWindowEx(notify, IntPtr.Zero, "SysPager", null);
+                IntPtr toolbar = FindWindowEx(pager, IntPtr.Zero, "ToolbarWindow32", null);
+                if (toolbar != IntPtr.Zero) scopes.Add(toolbar);
+                for (int i = 0; i < scopes.Count; i++)
+                {
+                    try
+                    {
+                        AutomationElement scope = AutomationElement.FromHandle(scopes[i]);
+                        if (scope == null) continue;
+                        Rectangle found = SearchTrayChildren(scope, 0);
+                        if (!found.IsEmpty) return found;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return Rectangle.Empty;
+        }
+
+        bool MatchesTrayName(string name)
+        {
+            string target = (trayName ?? "").Trim();
+            if (target.Length == 0) target = "DeepSeek Harness";
+            return name.IndexOf(target, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        Rectangle SearchTrayChildren(AutomationElement parent, int depth)
+        {
+            try
+            {
+                TreeWalker walker = TreeWalker.ControlViewWalker;
+                AutomationElement child = walker.GetFirstChild(parent);
+                while (child != null)
+                {
+                    try
+                    {
+                        string cls = (child.Current.ClassName ?? "").Trim();
+                        // Only the notification area buttons, never the app
+                        // buttons in the taskbar list (they may carry a window
+                        // title such as "DeepSeek Harness - 1 running window").
+                        bool trayButton = cls.StartsWith("SystemTray.", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(cls, "NotifyItemIcon", StringComparison.OrdinalIgnoreCase);
+                        string name = (child.Current.Name ?? "").Trim();
+                        if (trayButton && name.Length > 0 && MatchesTrayName(name))
+                        {
+                            System.Windows.Rect r = child.Current.BoundingRectangle;
+                            if (!r.IsEmpty && r.Width > 0 && r.Height > 0)
+                            {
+                                Rectangle rect = Rectangle.Round(new RectangleF((float)r.X, (float)r.Y, (float)r.Width, (float)r.Height));
+                                if (rect.Width > 0 && rect.Height > 0)
+                                {
+                                    foundTrayClass = cls;
+                                    foundTrayName = name;
+                                    return rect;
+                                }
+                            }
+                        }
+                        if (depth < 3)
+                        {
+                            Rectangle deeper = SearchTrayChildren(child, depth + 1);
+                            if (!deeper.IsEmpty) return deeper;
+                        }
+                    }
+                    catch { }
+                    child = walker.GetNextSibling(child);
+                }
+            }
+            catch { }
+            return Rectangle.Empty;
+        }
+
+        void RefreshIcon()
+        {
+            Rectangle found = FindTrayIcon();
+            Rectangle previous = lastReportedIcon;
+            lastReportedIcon = found;
+            if (found != previous)
+            {
+                if (found.IsEmpty) SendDiag("icon missing");
+                else SendDiag("icon found at " + found.Width + "x" + found.Height + " " + found.X + "," + found.Y + " class=" + foundTrayClass + " name=" + foundTrayName);
+            }
+            if (found.IsEmpty)
+            {
+                iconScreen = Rectangle.Empty;
+                return;
+            }
+            iconScreen = found;
+        }
+
+        // ---- show / hide / geometry --------------------------------------
+
+        void ComputeMetrics()
+        {
+            pad = S(8f);
+            rowH = S(66f);
+            footerH = S(46f);
+            visibleRows = Math.Min(items.Count, MaxVisibleRows);
+            cardW = S(360f);
+            listTop = pad;
+            listH = visibleRows * rowH;
+            footerTop = listTop + listH;
+            totalH = footerTop + S(1f) + footerH + pad;
+        }
+
+        Rectangle TrackRect()
+        {
+            if (items.Count <= MaxVisibleRows) return Rectangle.Empty;
+            if (visibleRows <= 0) return Rectangle.Empty;
+            return new Rectangle(Width - S(9f), listTop + S(8f), S(4f), Math.Max(S(8f), listH - S(16f)));
+        }
+
+        Rectangle ThumbRect()
+        {
+            Rectangle track = TrackRect();
+            if (track.IsEmpty) return Rectangle.Empty;
+            int maxTop = items.Count - visibleRows;
+            int thumbH = Math.Max(S(24f), (int)((long)track.Height * visibleRows / Math.Max(1, items.Count)));
+            thumbH = Math.Min(track.Height, thumbH);
+            int y = track.Top;
+            if (maxTop > 0 && track.Height > thumbH)
+                y = track.Top + (int)((long)(track.Height - thumbH) * topIndex / maxTop);
+            return new Rectangle(track.X, y, track.Width, thumbH);
+        }
+
+        void LayoutPopup()
+        {
+            if (items.Count == 0) return;
+            ComputeMetrics();
+            int centerX = iconScreen.IsEmpty ? Screen.PrimaryScreen.WorkingArea.Right - S(60f) : iconScreen.Left + iconScreen.Width / 2;
+            int centerY = iconScreen.IsEmpty ? Screen.PrimaryScreen.WorkingArea.Bottom - S(30f) : iconScreen.Top + iconScreen.Height / 2;
+            Screen screen = Screen.FromPoint(new Point(centerX, centerY));
+            Rectangle work = screen.WorkingArea;
+            int x = centerX - cardW / 2;
+            x = Math.Max(work.Left + S(6f), Math.Min(x, work.Right - cardW - S(6f)));
+            int y = work.Bottom - totalH - S(6f);
+            if (y < work.Top + S(6f)) y = work.Top + S(6f);
+            popupScreen = new Rectangle(x, y, cardW, totalH);
+            SetWindowPos(Handle, new IntPtr(-1), x, y, cardW, totalH, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+        }
+
+        void ShowPopup()
+        {
+            if (items.Count == 0 || shown) return;
+            ApplyTheme(false);
+            shown = true;
+            suppressUntilLeave = false;
+            hoverRow = -1;
+            hoverFooter = false;
+            outsideSince = DateTime.MinValue;
+            LayoutPopup();
+            Invalidate();
+        }
+
+        void HidePopup()
+        {
+            draggingThumb = false;
+            hoverRow = -1;
+            hoverFooter = false;
+            if (!shown) return;
+            shown = false;
+            ShowWindow(Handle, 0); // SW_HIDE
+        }
+
+        void InvalidateRowArea()
+        {
+            if (!shown) return;
+            Invalidate();
+        }
+
+        // ---- polling / hover logic ---------------------------------------
+
+        void Poll()
+        {
+            pollTick++;
+            if (pollTick % UiaRefreshTicks == 0 || (iconScreen.IsEmpty && pollTick % 3 == 0)) RefreshIcon();
+
+            POINT raw;
+            Point cursor;
+            if (GetCursorPos(out raw)) cursor = new Point(raw.X, raw.Y);
+            else cursor = Cursor.Position;
+
+            bool overIcon = !iconScreen.IsEmpty && iconScreen.Contains(cursor);
+            bool overPopup = shown && popupScreen.Contains(cursor);
+
+            if (suppressUntilLeave)
+            {
+                if (!overIcon) suppressUntilLeave = false;
+            }
+            else if (overIcon && items.Count > 0 && !shown)
+            {
+                ShowPopup();
+                overPopup = shown && popupScreen.Contains(cursor);
+            }
+
+            if (!shown) return;
+
+            if (items.Count == 0)
+            {
+                HidePopup();
+                return;
+            }
+
+            if (overIcon || overPopup)
+            {
+                outsideSince = DateTime.MinValue;
+            }
+            else
+            {
+                if (outsideSince == DateTime.MinValue) outsideSince = DateTime.UtcNow;
+                else if ((DateTime.UtcNow - outsideSince).TotalMilliseconds > HoverGraceMs)
+                {
+                    HidePopup();
+                    return;
+                }
+            }
+
+            int newHoverRow = -1;
+            bool newHoverFooter = false;
+            if (overPopup)
+            {
+                Point local = new Point(cursor.X - popupScreen.Left, cursor.Y - popupScreen.Top);
+                if (!draggingThumb && local.Y >= listTop && local.Y < listTop + listH)
+                {
+                    int row = (local.Y - listTop) / Math.Max(1, rowH);
+                    int index = row;
+                    if (index >= 0 && index < visibleRows) newHoverRow = index;
+                }
+                else if (local.Y >= footerTop + 1 && local.Y < totalH)
+                {
+                    newHoverFooter = true;
+                }
+            }
+            if (newHoverRow != hoverRow || newHoverFooter != hoverFooter)
+            {
+                hoverRow = newHoverRow;
+                hoverFooter = newHoverFooter;
+                Invalidate();
+            }
+        }
+
+        // ---- mouse / wheel -----------------------------------------------
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_MOUSEWHEEL && items.Count > MaxVisibleRows)
+            {
+                int delta = (short)((m.WParam.ToInt64() >> 16) & 0xFFFF);
+                int step = Math.Max(1, Math.Abs(delta) / 120) * (delta > 0 ? -1 : 1);
+                SetTop(topIndex + step);
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (!shown || e.Button != MouseButtons.Left) return;
+            if (TryScrollbarDown(e.Location)) return;
+
+            if (e.Y >= listTop && e.Y < listTop + listH)
+            {
+                int row = (e.Y - listTop) / Math.Max(1, rowH);
+                int index = topIndex + row;
+                if (row >= 0 && row < visibleRows && index >= 0 && index < items.Count)
+                {
+                    TrayItem item = items[index];
+                    string session = item.SessionId;
+                    HidePopup();
+                    suppressUntilLeave = true; // stay closed while the cursor is still on the icon
+                    SendOpen(session);
+                }
+                return;
+            }
+            if (e.Y >= footerTop + 1)
+            {
+                HidePopup();
+                suppressUntilLeave = true;
+            }
+        }
+
+        bool TryScrollbarDown(Point point)
+        {
+            Rectangle track = TrackRect();
+            if (track.IsEmpty) return false;
+            Rectangle grab = new Rectangle(track.Left - S(8f), track.Top, track.Width + S(12f), track.Height);
+            if (!grab.Contains(point)) return false;
+            Rectangle thumb = ThumbRect();
+            if (thumb.Contains(point))
+            {
+                draggingThumb = true;
+                dragOffset = point.Y - thumb.Top;
+                dragTrack = track;
+                dragThumb = thumb;
+                Capture = true;
+            }
+            else
+            {
+                SetTop(point.Y < thumb.Top ? topIndex - visibleRows : topIndex + visibleRows);
+            }
+            return true;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (!shown) return;
+            if (draggingThumb)
+            {
+                int span = dragTrack.Height - dragThumb.Height;
+                if (span > 0)
+                {
+                    float ratio = (float)(e.Y - dragOffset - dragTrack.Top) / span;
+                    ratio = Math.Max(0f, Math.Min(1f, ratio));
+                    int maxTop = Math.Max(0, items.Count - visibleRows);
+                    SetTop((int)Math.Round(ratio * maxTop));
+                }
+                return;
+            }
+            int row = -1;
+            bool footer = false;
+            if (e.Y >= listTop && e.Y < listTop + listH)
+            {
+                int candidate = (e.Y - listTop) / Math.Max(1, rowH);
+                if (candidate >= 0 && candidate < visibleRows) row = candidate;
+            }
+            else if (e.Y >= footerTop + 1)
+            {
+                footer = true;
+            }
+            if (row != hoverRow || footer != hoverFooter)
+            {
+                hoverRow = row;
+                hoverFooter = footer;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (draggingThumb)
+            {
+                draggingThumb = false;
+                Capture = false;
+            }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (hoverRow != -1 || hoverFooter)
+            {
+                hoverRow = -1;
+                hoverFooter = false;
+                Invalidate();
+            }
+        }
+
+        // ---- painting ----------------------------------------------------
+
+        static GraphicsPath RoundedRect(RectangleF rect, float radius)
+        {
+            GraphicsPath path = new GraphicsPath();
+            float d = radius * 2f;
+            if (d <= 0.5f || rect.Width < d || rect.Height < d)
+            {
+                path.AddRectangle(rect);
+                return path;
+            }
+            path.AddArc(rect.Left, rect.Top, d, d, 180, 90);
+            path.AddArc(rect.Right - d, rect.Top, d, d, 270, 90);
+            path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
+            path.AddArc(rect.Left, rect.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            PaintCard(e.Graphics);
+        }
+
+        void PaintCard(Graphics g)
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.Clear(Color.Transparent);
+
+            using (GraphicsPath bgPath = RoundedRect(new RectangleF(0, 0, Width, Height), S(11f)))
+            using (SolidBrush bgBrush = new SolidBrush(colorBg))
+                g.FillPath(bgBrush, bgPath);
+
+            if (items.Count == 0) return;
+
+            // Hovered row.
+            if (hoverRow >= 0 && hoverRow < visibleRows)
+            {
+                RectangleF hover = new RectangleF(S(5f), listTop + hoverRow * rowH + S(3f), Width - S(10f), rowH - S(6f));
+                using (GraphicsPath hp = RoundedRect(hover, S(7f)))
+                using (SolidBrush brush = new SolidBrush(colorHover))
+                    g.FillPath(brush, hp);
+            }
+
+            float textLeft = S(16f);
+            float textRight = S(15f) + (items.Count > MaxVisibleRows ? S(8f) : 0f);
+            float textW = Width - textLeft - textRight;
+            using (SolidBrush titleBrush = new SolidBrush(colorTitle))
+            using (SolidBrush previewBrush = new SolidBrush(colorPreview))
+            {
+                for (int slot = 0; slot < visibleRows; slot++)
+                {
+                    int index = topIndex + slot;
+                    if (index < 0 || index >= items.Count) continue;
+                    TrayItem item = items[index];
+                    int y = listTop + slot * rowH;
+                    string title = (item.Title ?? "").Trim();
+                    if (title.Length == 0) title = labelUntitled;
+                    RectangleF titleRect = new RectangleF(textLeft, y + S(9f), textW, S(22f));
+                    g.DrawString(title, titleFont, titleBrush, titleRect, fmtTitle);
+
+                    string status = (item.Status ?? "").Trim();
+                    string detail = (item.Detail ?? "").Trim();
+                    string preview = status;
+                    if (detail.Length > 0) preview = status.Length > 0 ? status + " \u00b7 " + detail : detail;
+                    RectangleF previewRect = new RectangleF(textLeft, y + S(32f), textW, S(32f));
+                    g.DrawString(preview, previewFont, previewBrush, previewRect, fmtPreview);
+                }
+            }
+
+            // Divider above the footer.
+            float lineY = footerTop + 0.5f;
+            using (Pen line = new Pen(colorDivider, 1f))
+                g.DrawLine(line, pad, lineY, Width - pad, lineY);
+
+            // Dismiss footer.
+            using (SolidBrush footerBrush = new SolidBrush(colorFooter))
+            {
+                RectangleF footerRect = new RectangleF(textLeft, footerTop + 1 + S(8f), textW, footerH - S(6f));
+                g.DrawString(labelDismiss, footerFont, footerBrush, footerRect, fmtOne);
+            }
+
+            // Scrollbar.
+            Rectangle track = TrackRect();
+            if (!track.IsEmpty)
+            {
+                Rectangle thumb = ThumbRect();
+                using (GraphicsPath tp = RoundedRect(new RectangleF(track.X, track.Y, track.Width, track.Height), track.Width / 2f))
+                using (SolidBrush tb = new SolidBrush(colorTrack))
+                    g.FillPath(tb, tp);
+                using (GraphicsPath hp = RoundedRect(new RectangleF(thumb.X, thumb.Y, thumb.Width, thumb.Height), thumb.Width / 2f))
+                using (SolidBrush hb = new SolidBrush(colorThumb))
+                    g.FillPath(hb, hp);
+            }
+
+            // Border.
+            using (GraphicsPath borderPath = RoundedRect(new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f), S(11f)))
+            using (Pen border = new Pen(colorBorder, 1f))
+                g.DrawPath(border, borderPath);
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (IsHandleCreated && !dwmRounded && Width > 0 && Height > 0)
+            {
+                using (GraphicsPath path = RoundedRect(new RectangleF(0, 0, Width, Height), S(11f)))
+                {
+                    Region old = Region;
+                    Region = new Region(path);
+                    if (old != null) old.Dispose();
+                }
+            }
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            timer.Stop();
+            base.OnFormClosed(e);
+        }
+    }
+}

@@ -10,6 +10,8 @@
 
 With several sessions running in parallel, the notification carries the session title, working directory, elapsed time and a short summary, so you can tell which task is waiting for you. Clicking it opens that session.
 
+On Windows, hovering the DSH system-tray icon also opens a card of unhandled notifications, newest first, even after the toast itself has gone.
+
 ## Install / update
 
 Needs DSH 0.3.0-rc.2 or later (`engines.dsh` is checked at install time); earlier DSH versions are not compatible. Windows 10/11 is fully supported; macOS is beta (see below).
@@ -62,6 +64,7 @@ Detail · Should the toast also show token usage?
 - Fires when `agent/status` turns `idle` — the moment a turn actually ends. Sessions that never started running do not notify.
 - Question and approval notices are driven by the session log (`tool/call` for `ask_user_question`, the `approval/asked` audit event), because the web relay claims those waterfalls first and never calls `next()`.
 - Clicking the body of a question toast answers it: one button per option, up to three, for a single question. A batch (1/3, 2/3 …) is walked one question at a time — each click posts the next question as a new toast, and only the last click submits the whole answer set. If any question needs free typing, the toast only reminds you.
+- **Tray hover card (Windows)**: hovering the DSH notification-area icon lists unhandled notifications newest first. Each row reuses the toast title, status and detail; up to six rows are visible at once with scroll wheel / scrollbar, and up to 60 entries are kept in host memory. Clicking a row opens that session. The footer ("Dismiss for now") only hides the card until the pointer leaves the icon; it does not clear the entry. Opening or returning to a session, a successful notification jump, the final answer in a batch or a successful approval click removes the corresponding entry. The queue is RAM-only and clears when the plugin is disabled or restarted. It can be switched off with **Hover the tray icon to list unhandled notices** (Windows only; disabled on macOS).
 - Approval toasts carry exactly the two buttons the in-app card has (allow once / deny). The request is held for `approvalTimeoutMs` (180s by default) and handed back to the app if you do not answer, so the agent never gets stuck. Clicking those buttons does not steal focus.
 - While you are looking at a session (window focused, that session on screen), its own notices stay quiet; other sessions still notify.
 - Goal mode (auto-continuing rounds) only notifies on the last round — complete or blocked.
@@ -73,13 +76,13 @@ Detail · Should the toast also show token usage?
 Two entries, same switches: the plugin page (full write-up) and **Settings → Popups** (configuration only). Everything takes effect immediately and is stored in `%DSH_HOME%\session-toast\settings.json`, which overrides `cordis.patch.yml`.
 
 - **Notifications**: finished / question / approval, taskbar blink
-- **Behaviour**: reply inside the toast, click to open the session, respect focus, hold back during goal rounds
+- **Behaviour**: reply inside the toast, click to open the session, tray hover card (Windows), respect focus, hold back during goal rounds
 - **Sounds**: three sound pickers (3 system sounds, 8 bundled effects, silent), custom `.wav`/`.mp3` files by name, volume sliders, quiet windows with 15-minute pickers
 
 ## Platforms and compatibility
 
 - **DSH 0.3.0-rc.2 and later**: supported; earlier DSH versions are not compatible.
-- **Windows 10/11**: full capability — WinRT toast with buttons, MCI playback with volume, `FlashWindowEx`, `dsh-session-toast:` protocol callbacks.
+- **Windows 10/11**: full capability — WinRT toast with buttons, MCI playback with volume, `FlashWindowEx`, `dsh-session-toast:` protocol callbacks, and a WinForms + UI Automation tray hover card (compiled on first use with the built-in .NET Framework 4 `csc.exe`; toasts still work without it).
 - **macOS 14+ (beta)**: reminders only — notifications come from the page via the Web Notifications API (falling back to `osascript`), sounds via `afplay`. No buttons, no taskbar blink. Written but never verified on a real Mac; expect rough edges.
 - **Linux**: not implemented.
 

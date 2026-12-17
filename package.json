@@ -43,6 +43,7 @@
     "toast.ps1",
     "jump.ps1",
     "launch.vbs",
+    "tray-hover.cs",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",

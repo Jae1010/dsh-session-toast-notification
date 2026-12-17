@@ -97,10 +97,10 @@ check('locale files are complete', () => {
   return files.join(', ')
 })
 
-check('PowerShell scripts are ASCII only', () => {
+check('PowerShell and tray helper scripts are ASCII only', () => {
   // Windows PowerShell 5.1 falls back to the ANSI code page unless the file
   // carries a BOM, and a mis-read script fails with unrelated syntax errors.
-  for (const file of ['toast.ps1', 'jump.ps1']) {
+  for (const file of ['toast.ps1', 'jump.ps1', 'tray-hover.cs']) {
     const bytes = readFileSync(join(ROOT, file))
     const text = bytes.toString('latin1')
     need(!/[^\x00-\x7f]/.test(text), `${file} contains non-ASCII bytes`)
@@ -111,7 +111,7 @@ check('PowerShell scripts are ASCII only', () => {
   // The whole point of the handler: a PowerShell cold start is ~860 ms, which is
   // most of the delay between clicking a notification and landing in the session.
   need(!/powershell\.exe/i.test(launcher), 'launch.vbs must not start PowerShell on the click path')
-  return 'toast.ps1, jump.ps1, launch.vbs'
+  return 'toast.ps1, jump.ps1, tray-hover.cs, launch.vbs'
 })
 
 check('bundled sounds are present', () => {
@@ -152,7 +152,7 @@ check('market idx matches the package version', () => {
 
 check('files list covers everything the plugin loads at runtime', () => {
   const files = pkg.files || []
-  for (const needed of ['index.js', 'client.js', 'toast.ps1', 'jump.ps1', 'launch.vbs', 'cordis.patch.yml', 'icon.svg']) {
+  for (const needed of ['index.js', 'client.js', 'toast.ps1', 'jump.ps1', 'launch.vbs', 'tray-hover.cs', 'cordis.patch.yml', 'icon.svg']) {
     need(files.includes(needed), `package.json files[] is missing ${needed}`)
   }
   need(files.some((entry) => entry.startsWith('locale/')), 'files[] is missing locale')
