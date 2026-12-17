@@ -298,8 +298,8 @@ const TRAY_TONES = [
 function tidyTrayText(value) {
   return String(value || '')
     .replace(/[\u0000-\u001f\u007f]+/g, ' ')
-    // The tray card is painted with GDI+ text, which has no colour emoji;
-    // strip pictographs so status words stay readable instead of tofu boxes.
+    // The tray card draws its own colored status sprite; strip pictographs
+    // from the status text so the glyph is not doubled or left as a tofu box.
     .replace(/[\p{Extended_Pictographic}\uFE0F\u200D]+/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim()
