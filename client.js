@@ -65,9 +65,11 @@ window.__ModuleLoader__.load({
     exports.name = 'dsh-session-toast-notification-client'
     // Cordis treats `inject` as a hard dependency: one service that is missing
     // in some host build keeps the whole page half from applying (the panel and
-    // the settings page simply never appear). Only `slots` is needed to mount;
-    // `uiWorkspace` and `sessions` are read through `ctx` where they are used and
-    // degrade to "the click did not open" when absent.
+    // the settings page simply never appear). Only `slots` is needed to mount.
+    // Optional services are declared on child fibers via `ctx.inject` below:
+    // reading a property of a service from `ctx.get` still checks the calling
+    // fiber's `inject`, so a soft read without that declaration throws
+    // `cannot get property "…" without inject`.
     exports.inject = ['slots']
 
     exports.apply = function apply(ctx) {
@@ -81,6 +83,31 @@ window.__ModuleLoader__.load({
       startMacNotifier(ctx)
       startGrantWatcher(ctx)
       registerSettings(ctx)
+    }
+
+    /**
+     * Run `callback` on a child fiber that declares optional services. The
+     * callback is skipped while a service is missing; when it is replaced the
+     * child is rebuilt, and teardown of the root disposes it with everything
+     * else. A minimal context without `inject` (unit harnesses) keeps working.
+     */
+    function withServices(ctx, deps, callback) {
+      function guarded() {
+        try {
+          callback.apply(this, arguments)
+        } catch (error) {
+          console.warn('[session-toast] optional service setup failed', error)
+        }
+      }
+      if (ctx && typeof ctx.inject === 'function') {
+        try {
+          ctx.inject(deps, guarded)
+        } catch (error) {
+          console.warn('[session-toast] optional service setup failed', error)
+        }
+        return
+      }
+      guarded(ctx)
     }
 
     /** The locale service, read softly so a page without it still boots. */
@@ -237,32 +264,34 @@ window.__ModuleLoader__.load({
     }
     /** Auto-answer later requests covered by an "allow for this session" click. */
     function startGrantWatcher(ctx) {
-      var ui = uiSessionOf(ctx)
-      var store = ui && ui.sessionStatus
-      if (!store || typeof store.subscribe !== 'function') return
-      try {
-        ctx.effect(function () {
-          function check() {
-            var list = pendingList(ctx)
-            for (var i = 0; i < list.length; i += 1) {
-              var pending = list[i]
-              if (pending.kind !== 'approval' || pending.answerable === false) continue
-              var granted = sessionGrants[String(pending.sessionId || '')]
-              if (!granted || granted[grantKey(pending.toolName, pending.reason)] !== true) continue
-              try {
-                pending.answer('allowed-once')
-              } catch {
-                // The request may have settled between the snapshot and here.
+      withServices(ctx, ['uiSession', 'uiSession.sessionStatus'], function (scope) {
+        var ui = uiSessionOf(scope)
+        var store = ui && ui.sessionStatus
+        if (!store || typeof store.subscribe !== 'function') return
+        try {
+          scope.effect(function () {
+            function check() {
+              var list = pendingList(scope)
+              for (var i = 0; i < list.length; i += 1) {
+                var pending = list[i]
+                if (pending.kind !== 'approval' || pending.answerable === false) continue
+                var granted = sessionGrants[String(pending.sessionId || '')]
+                if (!granted || granted[grantKey(pending.toolName, pending.reason)] !== true) continue
+                try {
+                  pending.answer('allowed-once')
+                } catch {
+                  // The request may have settled between the snapshot and here.
+                }
               }
             }
-          }
-          var dispose = store.subscribe(check)
-          check()
-          return dispose
-        })
-      } catch (error) {
-        console.warn('[session-toast] grant watcher failed', error)
-      }
+            var dispose = store.subscribe(check)
+            check()
+            return dispose
+          })
+        } catch (error) {
+          console.warn('[session-toast] grant watcher failed', error)
+        }
+      })
     }
 
     // ---------------------------------------------------------------------
@@ -627,6 +656,12 @@ window.__ModuleLoader__.load({
     }
 
     function startClickWatcher(ctx) {
+      withServices(ctx, ['uiSession', 'uiSession.sessionStatus', 'uiWorkspace', 'sessions'], function (scope) {
+        startClickWatcherOn(scope)
+      })
+    }
+
+    function startClickWatcherOn(ctx) {
       var stopped = false
       var timer
       // The host keeps a click alive until some page has actually opened the
@@ -968,13 +1003,15 @@ window.__ModuleLoader__.load({
           } catch {
             // Focus is advisory.
           }
-          if (item.clickToOpen && item.sessionId && ctx.uiWorkspace) {
-            Promise.resolve()
-              .then(function () { return openSessionWithRetry(ctx, item.sessionId) })
-              .then(function (outcome) {
-                if (!outcome.ok) console.warn('[session-toast] openSession failed', outcome.error)
-              })
-              .catch(function (error) { console.warn('[session-toast] openSession failed', error) })
+          if (item.clickToOpen && item.sessionId) {
+            withServices(ctx, ['uiWorkspace', 'sessions'], function (scope) {
+              Promise.resolve()
+                .then(function () { return openSessionWithRetry(scope, item.sessionId) })
+                .then(function (outcome) {
+                  if (!outcome.ok) console.warn('[session-toast] openSession failed', outcome.error)
+                })
+                .catch(function (error) { console.warn('[session-toast] openSession failed', error) })
+            })
           }
           try {
             notification.close()
