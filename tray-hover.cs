@@ -163,11 +163,9 @@ namespace DshTrayHover
         bool shown = false;
         bool suppressUntilLeave = false;
         bool themeDark = false;
-        BlinkOverlayForm blinkForm = null;
+        TrayIconBlink trayBlink = null;
         bool blinkOn = false;
-        bool blinkCovered = false;
         bool blinkMuted = false;
-        string lastBlinkError = "";
         int topIndex = 0;
         int hoverRow = -1;
         bool hoverFooter = false;
@@ -177,7 +175,6 @@ namespace DshTrayHover
         volatile bool iconRefreshing = false;
         string foundTrayClass = "";
         string foundTrayName = "";
-        int blinkX = 0, blinkY = 0, blinkCoverSide = 0;
         Rectangle popupScreen = Rectangle.Empty;
         Rectangle dismissButton = Rectangle.Empty;
         Dictionary<string, string> itemSignatures = new Dictionary<string, string>();
@@ -534,6 +531,7 @@ namespace DshTrayHover
         {
             timer.Stop();
             HidePopup();
+            try { DisposeBlink(); } catch { }
             Close();
             Application.ExitThread();
         }
@@ -897,112 +895,40 @@ namespace DshTrayHover
         {
             try
             {
-                if (items.Count == 0 || blinkMuted || iconScreen.IsEmpty)
+                if (items.Count == 0 || blinkMuted)
                 {
                     HideBlink();
                     return;
                 }
-                int baseSize = Math.Min(iconScreen.Width, iconScreen.Height);
-                if (baseSize <= 0)
-                {
-                    HideBlink();
-                    return;
-                }
-                // WeChat-like blink: keep the real icon untouched, then cover
-                // its whole glyph with a click-through patch of taskbar pixels
-                // for half of every second. A cover slightly larger than the
-                // glyph also hides the anti-aliased rim; nothing is drawn outside.
-                int coverSide = Math.Max(16, (int)Math.Round(baseSize * 0.6f));
-                int centerX = iconScreen.Left + iconScreen.Width / 2;
-                int centerY = iconScreen.Top + iconScreen.Height / 2;
-                uint phase = unchecked((uint)Environment.TickCount) % (uint)BlinkPeriodMs;
-                bool cover = phase >= (uint)(BlinkPeriodMs / 2);
-                if (!cover)
-                {
-                    bool changed = !blinkOn || blinkCovered;
-                    if (blinkCovered && blinkForm != null) blinkForm.HideOverlay();
-                    blinkCovered = false;
-                    lastBlinkError = "";
-                    if (changed)
-                    {
-                        SendDiag("blink show at " + centerX + "," + centerY + " side=" + coverSide);
-                    }
-                    blinkOn = true;
-                    return;
-                }
-                if (blinkForm == null) blinkForm = new BlinkOverlayForm();
-                int coverX = centerX - coverSide / 2;
-                int coverY = centerY - coverSide / 2;
-                bool sameCover = blinkCovered && blinkX == coverX && blinkY == coverY && blinkCoverSide == coverSide;
-                if (blinkCovered && !sameCover)
-                {
-                    // Sampling the new ring must not see the old cover.
-                    blinkForm.HideOverlay();
-                }
-                // The taskbar is topmost too. After it re-orders itself (hover
-                // animation, redraw, shell restart) an already-showing cover
-                // can sit behind it while IsWindowVisible still reports true,
-                // or the shell can hide it without our cached flag knowing.
-                // Re-assert the real layered window on every covered tick;
-                // only redraw when its size or position actually changed.
-                bool presented = sameCover
-                    ? blinkForm.KeepPresented()
-                    : blinkForm.PresentCover(coverX, coverY, coverSide);
-                if (!presented)
-                {
-                    string error = blinkForm.LastError;
-                    blinkForm.HideOverlay();
-                    blinkCovered = false;
-                    if (blinkOn) blinkOn = false;
-                    if (error != lastBlinkError)
-                    {
-                        lastBlinkError = error;
-                        SendDiag("blink failed " + error);
-                    }
-                    return;
-                }
-                blinkX = coverX;
-                blinkY = coverY;
-                blinkCoverSide = coverSide;
-                lastBlinkError = "";
-                if (!blinkOn || !blinkCovered)
-                {
-                    SendDiag("blink hide at " + centerX + "," + centerY + " side=" + coverSide);
-                }
-                blinkOn = true;
-                blinkCovered = true;
+                if (trayBlink == null) trayBlink = new TrayIconBlink(SendDiag);
+                trayBlink.Update(true, focusPid, trayName, 600);
+                blinkOn = trayBlink.IsActive;
             }
             catch (Exception ex)
             {
-                try { if (blinkForm != null) blinkForm.HideOverlay(); } catch { }
-                blinkCovered = false;
-                if (blinkOn)
-                {
-                    blinkOn = false;
-                    SendDiag("blink failed " + ex.GetType().Name);
-                }
+                try { if (trayBlink != null) trayBlink.Stop(); } catch { }
+                blinkOn = false;
+                SendDiag("blink failed " + ex.GetType().Name);
             }
         }
 
         void HideBlink()
         {
-            if (blinkForm != null) blinkForm.HideOverlay();
-            blinkCovered = false;
-            if (blinkOn)
+            if (trayBlink != null)
             {
-                blinkOn = false;
-                SendDiag("blink off");
+                try { trayBlink.Stop(); }
+                catch (Exception ex) { SendDiag("blink failed " + ex.GetType().Name); }
             }
+            blinkOn = false;
         }
 
         void DisposeBlink()
         {
             blinkOn = false;
-            blinkCovered = false;
-            if (blinkForm != null)
+            if (trayBlink != null)
             {
-                try { blinkForm.Dispose(); } catch { }
-                blinkForm = null;
+                try { trayBlink.Dispose(); } catch { }
+                trayBlink = null;
             }
         }
 
@@ -1415,405 +1341,508 @@ namespace DshTrayHover
         }
     }
 
-    // A click-through layered cover used as the "gone" half of the tray blink.
-    // Electron owns the real icon, so the helper hides it by covering the glyph
-    // with taskbar pixels sampled from the ring around it. No icon is redrawn
-    // and nothing is painted outside the covered area. Pixels are premultiplied
-    // BGRA pushed with UpdateLayeredWindow.
-    class BlinkOverlayForm : Form
+    // Native tray icon blink. Electron owns the real tray icon, but on Windows
+    // any process can temporarily replace that tray slot's icon through
+    // Shell_NotifyIcon(NIM_MODIFY). Alternate the original HICON with a fully
+    // transparent HICON so the slot stays hoverable and clickable in both
+    // phases, then always put the real icon back on mute, empty, or exit.
+    class TrayIconBlink : IDisposable
     {
-        const int WS_EX_TOPMOST = 0x00000008;
-        const int WS_EX_TRANSPARENT = 0x00000020;
-        const int WS_EX_TOOLWINDOW = 0x00000080;
-        const int WS_EX_LAYERED = 0x00080000;
-        const int WS_EX_NOACTIVATE = 0x08000000;
-        const int ULW_ALPHA = 2;
-        const byte AC_SRC_OVER = 0;
-        const byte AC_SRC_ALPHA = 1;
-        const int SW_HIDE = 0;
-        const int SW_SHOWNOACTIVATE = 4;
+        const uint NIM_MODIFY = 1;
+        const int NIF_ICON = 0x0002;
+        const uint IMAGE_ICON = 1;
+        const uint LR_LOADFROMFILE = 0x0010;
+        const int NOTIFYICONDATAW_SIZE = 976;
+        const int NOTIFYICONIDENTIFIER_SIZE = 40;
+        const int MAX_PROBED_UID = 16;
+        const string TRAY_HOST_CLASS = "Electron_NotifyIconHostWindow";
 
-        [StructLayout(LayoutKind.Sequential)]
-        struct POINT { public int X; public int Y; }
-        [StructLayout(LayoutKind.Sequential)]
-        struct SIZE { public int cx; public int cy; }
-        [StructLayout(LayoutKind.Sequential)]
-        struct BLENDFUNCTION
-        {
-            public byte BlendOp;
-            public byte BlendFlags;
-            public byte SourceConstantAlpha;
-            public byte AlphaFormat;
-        }
-        [StructLayout(LayoutKind.Sequential)]
-        struct BITMAPINFOHEADER
-        {
-            public uint biSize;
-            public int biWidth;
-            public int biHeight;
-            public ushort biPlanes;
-            public ushort biBitCount;
-            public uint biCompression;
-            public uint biSizeImage;
-            public int biXPelsPerMeter;
-            public int biYPelsPerMeter;
-            public uint biClrUsed;
-            public uint biClrImportant;
-        }
-        [StructLayout(LayoutKind.Sequential)]
-        struct BITMAPINFO
-        {
-            public BITMAPINFOHEADER bmiHeader;
-            public uint bmiColors;
-        }
-
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr LoadImage(IntPtr hinst, string name, uint type, int cx, int cy, uint load);
         [DllImport("user32.dll", SetLastError = true)]
-        static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize, IntPtr hdcSrc, ref POINT pptSrc, int crKey, ref BLENDFUNCTION pblend, int dwFlags);
+        static extern bool DestroyIcon(IntPtr hIcon);
+        [DllImport("shell32.dll", EntryPoint = "Shell_NotifyIconW", ExactSpelling = true, SetLastError = true)]
+        static extern bool ShellNotifyIcon(uint message, IntPtr data);
+        [DllImport("shell32.dll", EntryPoint = "Shell_NotifyIconGetRect", ExactSpelling = true)]
+        static extern int ShellNotifyIconGetRect(IntPtr identifier, IntPtr rect);
         [DllImport("user32.dll")]
-        static extern IntPtr GetDC(IntPtr hwnd);
+        static extern bool EnumWindows(EnumProc callback, IntPtr lParam);
+        delegate bool EnumProc(IntPtr hwnd, IntPtr lParam);
         [DllImport("user32.dll")]
-        static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
+        static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern int GetClassName(IntPtr hwnd, StringBuilder name, int max);
         [DllImport("user32.dll")]
-        static extern bool ShowWindow(IntPtr hwnd, int cmd);
-        [DllImport("user32.dll")]
-        static extern bool IsWindowVisible(IntPtr hwnd);
-        [DllImport("user32.dll", SetLastError = true)]
-        static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
-        static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
-        const uint SWP_NOSIZE = 0x0001;
-        const uint SWP_NOMOVE = 0x0002;
-        const uint SWP_NOACTIVATE = 0x0010;
-        const uint SWP_SHOWWINDOW = 0x0040;
-        [DllImport("gdi32.dll")]
-        static extern IntPtr CreateCompatibleDC(IntPtr hdc);
-        [DllImport("gdi32.dll")]
-        static extern bool DeleteDC(IntPtr hdc);
-        [DllImport("gdi32.dll")]
-        static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFO pbmi, uint usage, out IntPtr bits, IntPtr section, uint offset);
-        [DllImport("gdi32.dll")]
-        static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
-        [DllImport("gdi32.dll")]
-        static extern bool DeleteObject(IntPtr obj);
-        [DllImport("gdi32.dll")]
-        static extern bool BitBlt(IntPtr hdcDest, int xDest, int yDest, int width, int height,
-            IntPtr hdcSrc, int xSrc, int ySrc, int rop);
+        static extern bool IsWindow(IntPtr hwnd);
 
-        int[] framePixels;
-        IntPtr memDc = IntPtr.Zero;
-        IntPtr hBitmap = IntPtr.Zero;
-        IntPtr oldBitmap = IntPtr.Zero;
-        IntPtr pixels = IntPtr.Zero;
-        int bitmapSide;
-        bool nativeVisible = false;
+        readonly Action<string> diag;
+        IntPtr notifyData = IntPtr.Zero;
+        IntPtr targetHwnd = IntPtr.Zero;
+        uint targetUid = 0;
+        bool targetReady = false;
+        IntPtr normalIcon = IntPtr.Zero;
+        IntPtr blankIcon = IntPtr.Zero;
+        Rectangle blinkRect = Rectangle.Empty;
+        bool on = false;
+        bool showingBlank = false;
+        bool needsRestore = false;
+        bool disposed = false;
         string lastError = "";
+        string lastRectDiag = "";
+        DateTime nextAttempt = DateTime.MinValue;
+        DateTime nextFlip = DateTime.MinValue;
+        int lastPid = 0;
+        string lastName = "";
 
-        public string LastError { get { return lastError; } }
+        public bool IsActive { get { return on; } }
 
-        public BlinkOverlayForm()
+        public TrayIconBlink(Action<string> diag)
         {
-            Text = "DSH tray blink";
-            FormBorderStyle = FormBorderStyle.None;
-            StartPosition = FormStartPosition.Manual;
-            ShowInTaskbar = false;
-            ControlBox = false;
-            MinimizeBox = false;
-            MaximizeBox = false;
-            AutoScaleMode = AutoScaleMode.None;
-            BackColor = Color.Black;
+            this.diag = diag;
         }
 
-        protected override bool ShowWithoutActivation { get { return true; } }
-
-        protected override CreateParams CreateParams
+        void Diag(string text)
         {
-            get
-            {
-                CreateParams cp = base.CreateParams;
-                cp.ExStyle |= WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE;
-                cp.Style &= ~0x00C00000;
-                return cp;
-            }
+            try { if (diag != null) diag(text); }
+            catch { }
         }
 
-        void ReleaseBitmap()
+        void ReportError(string error)
         {
-            if (memDc != IntPtr.Zero && oldBitmap != IntPtr.Zero)
-            {
-                SelectObject(memDc, oldBitmap);
-                oldBitmap = IntPtr.Zero;
-            }
-            if (hBitmap != IntPtr.Zero)
-            {
-                DeleteObject(hBitmap);
-                hBitmap = IntPtr.Zero;
-            }
-            if (memDc != IntPtr.Zero)
-            {
-                DeleteDC(memDc);
-                memDc = IntPtr.Zero;
-            }
-            pixels = IntPtr.Zero;
-            framePixels = null;
-            bitmapSide = 0;
+            if (string.IsNullOrEmpty(error)) error = "unknown";
+            if (error == lastError) return;
+            lastError = error;
+            Diag("blink failed " + error);
         }
 
-        bool EnsureBitmap(int side)
+        public void Update(bool active, int pid, string trayName, int intervalMs)
         {
-            lastError = "";
-            if (memDc != IntPtr.Zero && bitmapSide == side && framePixels != null) return true;
-            ReleaseBitmap();
-            memDc = CreateCompatibleDC(IntPtr.Zero);
-            if (memDc == IntPtr.Zero)
-            {
-                lastError = "dc unavailable";
-                return false;
-            }
-            BITMAPINFO info = new BITMAPINFO();
-            info.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(BITMAPINFOHEADER));
-            info.bmiHeader.biWidth = side;
-            info.bmiHeader.biHeight = -side;
-            info.bmiHeader.biPlanes = 1;
-            info.bmiHeader.biBitCount = 32;
-            info.bmiHeader.biCompression = 0; // BI_RGB
-            IntPtr data;
-            hBitmap = CreateDIBSection(memDc, ref info, 0, out data, IntPtr.Zero, 0);
-            if (hBitmap == IntPtr.Zero)
-            {
-                DeleteDC(memDc);
-                memDc = IntPtr.Zero;
-                lastError = "dib unavailable";
-                return false;
-            }
-            oldBitmap = SelectObject(memDc, hBitmap);
-            pixels = data;
-            framePixels = new int[side * side];
-            bitmapSide = side;
-            return true;
-        }
-
-        // Average one line of 32-bit BGRX pixels already copied off the screen.
-        static bool SampleLine(int[] pixels, int width, int startX, int startY, int stepX, int stepY, int count,
-            out double red, out double green, out double blue)
-        {
-            red = green = blue = 0.0;
-            long sumR = 0, sumG = 0, sumB = 0;
-            for (int i = 0; i < count; i++)
-            {
-                int offset = (startY + stepY * i) * width + startX + stepX * i;
-                uint pixel = unchecked((uint)pixels[offset]);
-                sumR += (long)(pixel & 0xFFu);
-                sumG += (long)((pixel >> 8) & 0xFFu);
-                sumB += (long)((pixel >> 16) & 0xFFu);
-            }
-            if (count <= 0) return false;
-            red = (double)sumR / count;
-            green = (double)sumG / count;
-            blue = (double)sumB / count;
-            return true;
-        }
-
-        // Paint the cover with a smooth gradient fitted to the taskbar pixels
-        // just outside it, so hiding the glyph does not leave a flat-colored
-        // square against the tray's acrylic background or hover highlight.
-        bool FillCover(int side, int x, int y, IntPtr screenDc)
-        {
-            const int gap = 2;
-            int span = side + gap * 2;
-            int[] sample = new int[span * span];
-            IntPtr sampleDc = IntPtr.Zero;
-            IntPtr sampleDib = IntPtr.Zero;
-            IntPtr sampleOld = IntPtr.Zero;
-            IntPtr sampleBits = IntPtr.Zero;
+            if (disposed) return;
             try
             {
-                sampleDc = CreateCompatibleDC(screenDc);
-                if (sampleDc == IntPtr.Zero)
+                if (!active)
                 {
-                    lastError = "sample dc unavailable";
+                    Stop();
+                    return;
+                }
+                if (intervalMs < 100) intervalMs = 100;
+                DateTime now = DateTime.UtcNow;
+                if (!targetReady)
+                {
+                    if (now < nextAttempt) return;
+                    nextAttempt = now.AddMilliseconds(3000);
+                    string error;
+                    if (!Prepare(pid, trayName, out error))
+                    {
+                        ReportError(error);
+                        return;
+                    }
+                    lastError = "";
+                }
+                if (!on)
+                {
+                    if (!TryGetRect(targetHwnd, targetUid, out blinkRect))
+                    {
+                        InvalidateTarget();
+                        ReportError("tray rect unavailable");
+                        return;
+                    }
+                    if (!Apply(true)) return;
+                    showingBlank = true;
+                    needsRestore = true;
+                    on = true;
+                    lastRectDiag = "";
+                    nextFlip = DateTime.UtcNow.AddMilliseconds(intervalMs);
+                    EmitPhase("blink hide");
+                    return;
+                }
+                if (DateTime.UtcNow >= nextFlip)
+                {
+                    bool wantBlank = !showingBlank;
+                    if (Apply(wantBlank))
+                    {
+                        showingBlank = wantBlank;
+                        lastError = "";
+                        nextFlip = DateTime.UtcNow.AddMilliseconds(intervalMs);
+                        EmitPhase(wantBlank ? "blink hide" : "blink show");
+                    }
+                    else
+                    {
+                        nextFlip = DateTime.UtcNow.AddMilliseconds(Math.Max(100, intervalMs));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                ReportError(ex.GetType().Name);
+            }
+        }
+
+        public void Stop()
+        {
+            if (disposed) return;
+            try
+            {
+                bool wasOn = on;
+                if (!targetReady && needsRestore && lastPid > 0 && DateTime.UtcNow >= nextAttempt)
+                {
+                    nextAttempt = DateTime.UtcNow.AddMilliseconds(3000);
+                    string error;
+                    if (!Prepare(lastPid, lastName, out error)) ReportError(error);
+                }
+                if (targetReady && (showingBlank || needsRestore || wasOn))
+                {
+                    if (Apply(false))
+                    {
+                        showingBlank = false;
+                        needsRestore = false;
+                        lastError = "";
+                    }
+                    else
+                    {
+                        needsRestore = true;
+                    }
+                }
+                on = false;
+                if (wasOn)
+                {
+                    lastRectDiag = "";
+                    Diag("blink off");
+                }
+            }
+            catch (Exception ex)
+            {
+                ReportError(ex.GetType().Name);
+                on = false;
+            }
+        }
+
+        void EmitPhase(string label)
+        {
+            if (blinkRect.IsEmpty) return;
+            int side = Math.Min(blinkRect.Width, blinkRect.Height);
+            if (side < 16) side = 16;
+            int cx = blinkRect.Left + blinkRect.Width / 2;
+            int cy = blinkRect.Top + blinkRect.Height / 2;
+            string text = label + " at " + cx + "," + cy + " side=" + side;
+            if (text == lastRectDiag) return;
+            lastRectDiag = text;
+            Diag(text);
+        }
+
+        bool Prepare(int pid, string trayName, out string error)
+        {
+            error = "";
+            try
+            {
+                if (IntPtr.Size != 8)
+                {
+                    error = "unsupported architecture";
                     return false;
                 }
-                BITMAPINFO info = new BITMAPINFO();
-                info.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(BITMAPINFOHEADER));
-                info.bmiHeader.biWidth = span;
-                info.bmiHeader.biHeight = -span;
-                info.bmiHeader.biPlanes = 1;
-                info.bmiHeader.biBitCount = 32;
-                info.bmiHeader.biCompression = 0; // BI_RGB
-                sampleDib = CreateDIBSection(screenDc, ref info, 0, out sampleBits, IntPtr.Zero, 0);
-                if (sampleDib == IntPtr.Zero)
+                int ownerPid;
+                string exe = FindDshExe(pid, out ownerPid);
+                if (string.IsNullOrEmpty(exe))
                 {
-                    lastError = "sample dib unavailable";
+                    error = "dsh executable not found";
                     return false;
                 }
-                sampleOld = SelectObject(sampleDc, sampleDib);
-                if (sampleOld == IntPtr.Zero)
+                string exeDir = Path.GetDirectoryName(exe);
+                string originalPath = Path.Combine(Path.Combine(exeDir, "resources"), "tray.ico");
+                if (!File.Exists(originalPath))
                 {
-                    lastError = "sample select failed";
+                    error = "tray icon file not found";
                     return false;
                 }
-                if (!BitBlt(sampleDc, 0, 0, span, span, screenDc, x - gap, y - gap, 0x00CC0020))
+                string helperDir = Path.GetDirectoryName(Application.ExecutablePath);
+                string blankPath = Path.Combine(helperDir, "tray-blank.ico");
+                EnsureBlankIcon(blankPath);
+                IntPtr original = LoadImage(IntPtr.Zero, originalPath, IMAGE_ICON, 0, 0, LR_LOADFROMFILE);
+                if (original == IntPtr.Zero)
                 {
-                    lastError = "taskbar pixels unavailable";
+                    error = "load original icon failed";
                     return false;
                 }
-                Marshal.Copy(sampleBits, sample, 0, sample.Length);
+                IntPtr blank = LoadImage(IntPtr.Zero, blankPath, IMAGE_ICON, 0, 0, LR_LOADFROMFILE);
+                if (blank == IntPtr.Zero)
+                {
+                    DestroyIcon(original);
+                    error = "load transparent icon failed";
+                    return false;
+                }
+                IntPtr hwnd;
+                uint uid;
+                if (!FindTrayHost(ownerPid, out hwnd, out uid))
+                {
+                    DestroyIcon(original);
+                    DestroyIcon(blank);
+                    error = "tray host not found";
+                    return false;
+                }
+                ReleaseIcons();
+                normalIcon = original;
+                blankIcon = blank;
+                targetHwnd = hwnd;
+                targetUid = uid;
+                targetReady = true;
+                showingBlank = false;
+                lastPid = ownerPid;
+                lastName = trayName ?? "";
+                if (notifyData == IntPtr.Zero)
+                {
+                    notifyData = Marshal.AllocHGlobal(NOTIFYICONDATAW_SIZE);
+                    for (int i = 0; i < NOTIFYICONDATAW_SIZE; i++) Marshal.WriteByte(notifyData, i, 0);
+                }
+                nextAttempt = DateTime.MinValue;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = "prepare " + ex.GetType().Name;
+                return false;
+            }
+        }
+
+        static string FindDshExe(int pid, out int ownerPid)
+        {
+            ownerPid = pid;
+            if (pid > 0)
+            {
+                try
+                {
+                    using (System.Diagnostics.Process p = System.Diagnostics.Process.GetProcessById(pid))
+                    {
+                        string file = p.MainModule.FileName;
+                        if (HasTrayIcon(file)) return file;
+                    }
+                }
+                catch { }
+            }
+            try
+            {
+                System.Diagnostics.Process[] processes = System.Diagnostics.Process.GetProcessesByName("DeepSeek Harness");
+                foreach (System.Diagnostics.Process p in processes)
+                {
+                    using (p)
+                    {
+                        try
+                        {
+                            string file = p.MainModule.FileName;
+                            if (!HasTrayIcon(file)) continue;
+                            if (pid <= 0)
+                            {
+                                ownerPid = p.Id;
+                                return file;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        static bool HasTrayIcon(string exe)
+        {
+            if (string.IsNullOrEmpty(exe)) return false;
+            string dir = Path.GetDirectoryName(exe);
+            if (string.IsNullOrEmpty(dir)) return false;
+            return File.Exists(Path.Combine(Path.Combine(dir, "resources"), "tray.ico"));
+        }
+
+        bool FindTrayHost(int pid, out IntPtr foundHwnd, out uint foundUid)
+        {
+            foundHwnd = IntPtr.Zero;
+            foundUid = 0;
+            if (pid <= 0) return false;
+            List<IntPtr> hosts = new List<IntPtr>();
+            EnumProc callback = delegate(IntPtr hwnd, IntPtr lParam)
+            {
+                if (!IsWindow(hwnd)) return true;
+                uint wp;
+                GetWindowThreadProcessId(hwnd, out wp);
+                if ((int)wp != pid) return true;
+                StringBuilder name = new StringBuilder(256);
+                int n = GetClassName(hwnd, name, name.Capacity);
+                if (n > 0 && name.ToString() == TRAY_HOST_CLASS) hosts.Add(hwnd);
+                return true;
+            };
+            EnumWindows(callback, IntPtr.Zero);
+            GC.KeepAlive(callback);
+            foreach (IntPtr hwnd in hosts)
+            {
+                for (uint uid = 0; uid <= MAX_PROBED_UID; uid++)
+                {
+                    Rectangle rect;
+                    if (TryGetRect(hwnd, uid, out rect))
+                    {
+                        foundHwnd = hwnd;
+                        foundUid = uid;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        static bool TryGetRect(IntPtr hwnd, uint uid, out Rectangle rect)
+        {
+            rect = Rectangle.Empty;
+            if (IntPtr.Size != 8) return false;
+            byte[] identifier = new byte[NOTIFYICONIDENTIFIER_SIZE];
+            WriteU32(identifier, 0, (uint)NOTIFYICONIDENTIFIER_SIZE);
+            WriteU64(identifier, 8, (ulong)hwnd.ToInt64());
+            WriteU32(identifier, 16, uid);
+            IntPtr idPtr = Marshal.AllocHGlobal(NOTIFYICONIDENTIFIER_SIZE);
+            IntPtr rectPtr = Marshal.AllocHGlobal(16);
+            try
+            {
+                Marshal.Copy(identifier, 0, idPtr, identifier.Length);
+                for (int i = 0; i < 16; i++) Marshal.WriteByte(rectPtr, i, 0);
+                int hr = ShellNotifyIconGetRect(idPtr, rectPtr);
+                if (hr != 0) return false;
+                int left = Marshal.ReadInt32(rectPtr, 0);
+                int top = Marshal.ReadInt32(rectPtr, 4);
+                int right = Marshal.ReadInt32(rectPtr, 8);
+                int bottom = Marshal.ReadInt32(rectPtr, 12);
+                if (right <= left || bottom <= top) return false;
+                rect = Rectangle.FromLTRB(left, top, right, bottom);
+                return true;
+            }
+            catch
+            {
+                return false;
             }
             finally
             {
-                if (sampleDc != IntPtr.Zero)
-                {
-                    if (sampleOld != IntPtr.Zero) SelectObject(sampleDc, sampleOld);
-                    DeleteDC(sampleDc);
-                }
-                if (sampleDib != IntPtr.Zero) DeleteObject(sampleDib);
+                Marshal.FreeHGlobal(idPtr);
+                Marshal.FreeHGlobal(rectPtr);
             }
-            double topR = 0, topG = 0, topB = 0;
-            double bottomR = 0, bottomG = 0, bottomB = 0;
-            double leftR = 0, leftG = 0, leftB = 0;
-            double rightR = 0, rightG = 0, rightB = 0;
-            bool okTop = SampleLine(sample, span, 0, 0, 1, 0, span, out topR, out topG, out topB);
-            bool okBottom = SampleLine(sample, span, 0, span - 1, 1, 0, span, out bottomR, out bottomG, out bottomB);
-            bool okLeft = SampleLine(sample, span, 0, 0, 0, 1, span, out leftR, out leftG, out leftB);
-            bool okRight = SampleLine(sample, span, span - 1, 0, 0, 1, span, out rightR, out rightG, out rightB);
-            double baseR = 0, baseG = 0, baseB = 0;
-            int edges = 0;
-            if (okTop) { baseR += topR; baseG += topG; baseB += topB; edges++; }
-            if (okBottom) { baseR += bottomR; baseG += bottomG; baseB += bottomB; edges++; }
-            if (okLeft) { baseR += leftR; baseG += leftG; baseB += leftB; edges++; }
-            if (okRight) { baseR += rightR; baseG += rightG; baseB += rightB; edges++; }
-            if (edges == 0)
-            {
-                lastError = "taskbar pixels unavailable";
-                return false;
-            }
-            baseR /= edges;
-            baseG /= edges;
-            baseB /= edges;
-            double lineSpan = side + gap * 2 - 1;
-            double dxR = okLeft && okRight ? (rightR - leftR) / lineSpan : 0.0;
-            double dxG = okLeft && okRight ? (rightG - leftG) / lineSpan : 0.0;
-            double dxB = okLeft && okRight ? (rightB - leftB) / lineSpan : 0.0;
-            double dyR = okTop && okBottom ? (bottomR - topR) / lineSpan : 0.0;
-            double dyG = okTop && okBottom ? (bottomG - topG) / lineSpan : 0.0;
-            double dyB = okTop && okBottom ? (bottomB - topB) / lineSpan : 0.0;
-            double mid = (side - 1) / 2.0;
-            for (int py = 0; py < side; py++)
-            {
-                double oy = py - mid;
-                for (int px = 0; px < side; px++)
-                {
-                    double ox = px - mid;
-                    int r = ClampByte(baseR + dxR * ox + dyR * oy);
-                    int g = ClampByte(baseG + dxG * ox + dyG * oy);
-                    int b = ClampByte(baseB + dxB * ox + dyB * oy);
-                    framePixels[py * side + px] = unchecked((int)(0xFF000000u | ((uint)r << 16) | ((uint)g << 8) | (uint)b));
-                }
-            }
-            return true;
         }
 
-        static int ClampByte(double value)
+        static void WriteU32(byte[] buffer, int offset, uint value)
         {
-            int rounded = (int)Math.Round(value);
-            if (rounded < 0) return 0;
-            if (rounded > 255) return 255;
-            return rounded;
+            buffer[offset] = (byte)(value & 0xFF);
+            buffer[offset + 1] = (byte)((value >> 8) & 0xFF);
+            buffer[offset + 2] = (byte)((value >> 16) & 0xFF);
+            buffer[offset + 3] = (byte)((value >> 24) & 0xFF);
         }
 
-        public bool PresentCover(int x, int y, int side)
+        static void WriteU64(byte[] buffer, int offset, ulong value)
         {
-            if (side <= 0) { lastError = "bad side"; return false; }
-            if (!EnsureBitmap(side)) return false;
-            POINT dst;
-            dst.X = x;
-            dst.Y = y;
-            SIZE size;
-            size.cx = side;
-            size.cy = side;
-            POINT src;
-            src.X = 0;
-            src.Y = 0;
-            BLENDFUNCTION blend;
-            blend.BlendOp = AC_SRC_OVER;
-            blend.BlendFlags = 0;
-            blend.SourceConstantAlpha = 255;
-            blend.AlphaFormat = AC_SRC_ALPHA;
-            IntPtr screenDc = GetDC(IntPtr.Zero);
-            if (screenDc == IntPtr.Zero)
+            for (int i = 0; i < 8; i++)
             {
-                lastError = "screen dc unavailable";
-                return false;
+                buffer[offset + i] = (byte)((value >> (i * 8)) & 0xFF);
             }
-            if (!FillCover(side, x, y, screenDc))
-            {
-                ReleaseDC(IntPtr.Zero, screenDc);
-                return false;
-            }
-            Marshal.Copy(framePixels, 0, pixels, framePixels.Length);
-            bool updated = UpdateLayeredWindow(Handle, screenDc, ref dst, ref size, memDc, ref src, 0, ref blend, ULW_ALPHA);
-            ReleaseDC(IntPtr.Zero, screenDc);
-            if (!updated)
-            {
-                lastError = "update layered window failed";
-                return false;
-            }
-            lastError = "";
-            return KeepPresented();
         }
 
-        public bool KeepPresented()
+        bool Apply(bool blank)
         {
-            if (!IsHandleCreated)
-            {
-                lastError = "cover handle missing";
-                return false;
-            }
-            if (!IsWindowVisible(Handle))
-            {
-                ShowWindow(Handle, SW_SHOWNOACTIVATE);
-            }
-            // Both the taskbar and this cover are topmost. Keep the cover as
-            // the most recently raised topmost window on every tick so the
-            // shell's own hover/redraw cannot leave it silently underneath.
-            if (!SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW))
-            {
-                lastError = "raise cover failed " + Marshal.GetLastWin32Error();
-                return false;
-            }
-            nativeVisible = IsWindowVisible(Handle);
-            if (!nativeVisible)
-            {
-                lastError = "cover not visible";
-                return false;
-            }
-            lastError = "";
-            return true;
+            if (!targetReady || notifyData == IntPtr.Zero) return false;
+            IntPtr icon = blank ? blankIcon : normalIcon;
+            if (icon == IntPtr.Zero) return false;
+            Marshal.WriteInt32(notifyData, 0, NOTIFYICONDATAW_SIZE);
+            Marshal.WriteInt64(notifyData, 8, targetHwnd.ToInt64());
+            Marshal.WriteInt32(notifyData, 16, (int)targetUid);
+            Marshal.WriteInt32(notifyData, 20, NIF_ICON);
+            Marshal.WriteInt64(notifyData, 32, icon.ToInt64());
+            if (ShellNotifyIcon(NIM_MODIFY, notifyData)) return true;
+            ReportError("shell rejected icon change");
+            if (!IsWindow(targetHwnd)) InvalidateTarget();
+            return false;
         }
 
-        public void HideOverlay()
+        void ReleaseIcons()
         {
-            if (!IsHandleCreated)
+            if (normalIcon != IntPtr.Zero)
             {
-                nativeVisible = false;
-                return;
+                try { DestroyIcon(normalIcon); } catch { }
+                normalIcon = IntPtr.Zero;
             }
-            if (IsWindowVisible(Handle)) ShowWindow(Handle, SW_HIDE);
-            nativeVisible = IsWindowVisible(Handle);
+            if (blankIcon != IntPtr.Zero)
+            {
+                try { DestroyIcon(blankIcon); } catch { }
+                blankIcon = IntPtr.Zero;
+            }
         }
 
-        protected override void Dispose(bool disposing)
+        void InvalidateTarget()
+        {
+            ReleaseIcons();
+            targetHwnd = IntPtr.Zero;
+            targetUid = 0;
+            targetReady = false;
+            showingBlank = false;
+        }
+
+        public void Dispose()
+        {
+            if (disposed) return;
+            try { Stop(); }
+            catch { }
+            disposed = true;
+            ReleaseIcons();
+            if (notifyData != IntPtr.Zero)
+            {
+                try { Marshal.FreeHGlobal(notifyData); } catch { }
+                notifyData = IntPtr.Zero;
+            }
+        }
+
+        static void EnsureBlankIcon(string path)
         {
             try
             {
-                if (nativeVisible && IsHandleCreated) ShowWindow(Handle, SW_HIDE);
+                if (File.Exists(path) && new FileInfo(path).Length > 0) return;
             }
             catch { }
-            nativeVisible = false;
-            try { ReleaseBitmap(); }
-            catch { }
-            base.Dispose(disposing);
+            int[] sizes = new int[] { 16, 20, 24, 32, 40, 48 };
+            int offset = 6 + 16 * sizes.Length;
+            using (FileStream stream = File.Create(path))
+            using (BinaryWriter writer = new BinaryWriter(stream))
+            {
+                writer.Write((ushort)0);
+                writer.Write((ushort)1);
+                writer.Write((ushort)sizes.Length);
+                foreach (int size in sizes)
+                {
+                    int stride = ((size + 31) / 32) * 4;
+                    int bytes = 40 + size * size * 4 + stride * size;
+                    writer.Write((byte)size);
+                    writer.Write((byte)size);
+                    writer.Write((byte)0);
+                    writer.Write((byte)0);
+                    writer.Write((ushort)1);
+                    writer.Write((ushort)32);
+                    writer.Write((uint)bytes);
+                    writer.Write((uint)offset);
+                    offset += bytes;
+                }
+                foreach (int size in sizes)
+                {
+                    int stride = ((size + 31) / 32) * 4;
+                    writer.Write((uint)40);
+                    writer.Write(size);
+                    writer.Write(size * 2);
+                    writer.Write((ushort)1);
+                    writer.Write((ushort)32);
+                    writer.Write((uint)0);
+                    writer.Write((uint)(size * size * 4));
+                    writer.Write(0);
+                    writer.Write(0);
+                    writer.Write((uint)0);
+                    writer.Write((uint)0);
+                    writer.Write(new byte[size * size * 4]);
+                    byte[] mask = new byte[stride * size];
+                    for (int i = 0; i < mask.Length; i++) mask[i] = 0xFF;
+                    writer.Write(mask);
+                }
+                writer.Flush();
+            }
         }
     }
+
     // Colored tone icons for the hover card. The PNG is a 4x3 grid of 48px
     // cells drawn from Segoe UI Emoji (the same colored glyphs the Windows
     // toast uses), so the card does not depend on GDI+ DrawString color fonts.

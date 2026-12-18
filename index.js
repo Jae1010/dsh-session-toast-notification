@@ -882,7 +882,13 @@ export function apply(ctx, config) {
     trayHelper = null
     if (!child) return
     try { child.stdin?.end() } catch { /* already gone */ }
-    try { child.kill() } catch { /* already gone */ }
+    // Closing stdin lets the helper restore the real tray icon before it exits.
+    // Only force it down if that graceful shutdown hangs.
+    const timer = setTimeout(() => {
+      try { if (child.exitCode === null) child.kill() } catch { /* already gone */ }
+    }, 2000)
+    timer.unref?.()
+    child.once('exit', () => clearTimeout(timer))
   }
 
   function ensureTrayHelper() {
