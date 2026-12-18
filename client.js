@@ -73,9 +73,14 @@ window.__ModuleLoader__.load({
     exports.inject = ['slots']
 
     exports.apply = function apply(ctx) {
-      // Read the language once more here: the service exists by now even if the
-      // document was still English when this module was loaded.
-      localeRuntime = localeOf(ctx)
+      // The locale service is optional and may be provided after this plugin
+      // applies (the locale plugin reads its stored language first), so it
+      // must be declared on a child fiber. Reading it from the root fiber
+      // without `inject` throws, which is why the page used to fall back to
+      // guessing from the browser's language and showed the wrong one.
+      withServices(ctx, ['locale'], function (scope) {
+        attachLocale(scope)
+      })
       refreshCopy()
       startClickWatcher(ctx)
       startPresence(ctx)
@@ -118,6 +123,36 @@ window.__ModuleLoader__.load({
         return null
       }
       return null
+    }
+
+    /**
+     * Follow the locale service DSH actually uses. Runs on the child fiber
+     * declared in apply; Cordis calls it once the service is there (and again
+     * if it is replaced). Every string that reads COPY follows it, so the UI
+     * matches the language picked in DSH rather than the browser's.
+     */
+    function attachLocale(scope) {
+      var runtime = localeOf(scope)
+      if (!runtime) return
+      localeRuntime = runtime
+      try {
+        if (typeof runtime.subscribe === 'function') {
+          scope.effect(function () {
+            var off = runtime.subscribe(function () { notifyPageLanguage() })
+            return function () {
+              try {
+                if (typeof off === 'function') off()
+              } catch {
+                // Already unsubscribed.
+              }
+              if (localeRuntime === runtime) localeRuntime = null
+            }
+          })
+        }
+      } catch (error) {
+        console.warn('[session-toast] locale subscription failed', error)
+      }
+      notifyPageLanguage()
     }
 
     // ---------------------------------------------------------------------
@@ -386,7 +421,7 @@ window.__ModuleLoader__.load({
             name: 'conversation.input.left',
             id: 'session-toast-bell',
             order: 31,
-            label: function () { return COPY.bellLabel },
+            label: function () { return prefersChinese() ? ZH.bellLabel : EN.bellLabel },
           }, SessionBells)
         })
       } catch (error) {
@@ -1081,9 +1116,10 @@ window.__ModuleLoader__.load({
             id: 'session-toast',
             order: 90,
             label: function () {
-              // The user asked for the settings nav to stay Chinese even when
-              // the app is in another language.
-              return ZH.nav
+              // Read the live locale on every call: the settings shell redraws
+              // its rows (and calls this) on a locale change, possibly before
+              // this plugin's own subscription has refreshed COPY.
+              return prefersChinese() ? ZH.nav : EN.nav
             },
           }, SettingsSection)
         })
@@ -1750,8 +1786,8 @@ window.__ModuleLoader__.load({
     }
 
     var ZH = {
-      nav: '弹窗提醒',
-      sectionTitle: '会话事件弹窗提醒',
+      nav: '消息提醒',
+      sectionTitle: '会话事件消息提醒',
       sectionHint: '这里只有开关和提示音；完整说明、通知样例和实现细节在「插件 → 会话事件弹窗提醒」的页面里。',
       notify: '通知',
       sound: '提示音',
@@ -1831,8 +1867,8 @@ window.__ModuleLoader__.load({
     }
 
     var EN = {
-      nav: 'Popups',
-      sectionTitle: 'Session event popup',
+      nav: 'Message reminders',
+      sectionTitle: 'Session event reminders',
       sectionHint: 'Only switches and sounds here; the full write-up with notification samples lives on the Plugins page for this bundle.',
       notify: 'Notifications',
       sound: 'Sounds',
@@ -1916,6 +1952,9 @@ window.__ModuleLoader__.load({
     /** The locale service of this page, when the frame it runs in has one. */
     var localeRuntime = null
 
+    /** Mounted components that render COPY and need a re-render on a switch. */
+    var pageLanguageListeners = []
+
     /** The locale id the app is actually showing right now, '' when unknown. */
     function activeLocaleId() {
       try {
@@ -1952,6 +1991,19 @@ window.__ModuleLoader__.load({
       return true
     }
 
+    /** Refresh COPY and re-render every mounted component that reads it. */
+    function notifyPageLanguage() {
+      if (!refreshCopy()) return
+      var listeners = pageLanguageListeners.slice()
+      for (var i = 0; i < listeners.length; i += 1) {
+        try {
+          listeners[i]()
+        } catch {
+          // A component may have unmounted between the snapshot and here.
+        }
+      }
+    }
+
     /** Re-render whenever the language the app shows changes. */
     function usePageLanguage() {
       var state = React.useState(0)
@@ -1960,25 +2012,18 @@ window.__ModuleLoader__.load({
         var disposed = false
         function update() {
           if (disposed) return
-          if (refreshCopy()) bump(function (value) { return value + 1 })
+          bump(function (value) { return value + 1 })
         }
-        // Two independent signals: the locale service (fires on any change it
-        // makes) and the `lang` attribute the shell writes. Either one alone is
-        // enough, so the slow poll below is only armed when both are missing.
-        var watched = false
-        var off
-        try {
-          if (localeRuntime && typeof localeRuntime.subscribe === 'function') {
-            off = localeRuntime.subscribe(update)
-            watched = typeof off === 'function'
-          }
-        } catch {
-          // Falls through to the observer.
-        }
+        pageLanguageListeners.push(update)
+        // One shared locale subscription (attachLocale) pushes to every mounted
+        // component. The document `lang` attribute the shell writes and the
+        // browser's language event remain fallbacks for a shell without the
+        // service; the slow poll is only armed when none of them exists.
+        var watched = !!(localeRuntime && typeof localeRuntime.subscribe === 'function')
         var observer
         try {
           if (typeof MutationObserver === 'function' && document.documentElement) {
-            observer = new MutationObserver(update)
+            observer = new MutationObserver(notifyPageLanguage)
             observer.observe(document.documentElement, { attributes: true, attributeFilter: ['lang'] })
             watched = true
           }
@@ -1990,27 +2035,24 @@ window.__ModuleLoader__.load({
         var timer = null
         if (!watched) {
           try {
-            timer = setInterval(update, 1500)
+            timer = setInterval(notifyPageLanguage, 1500)
           } catch {
             timer = null
           }
         }
         try {
-          window.addEventListener('languagechange', update)
+          window.addEventListener('languagechange', notifyPageLanguage)
         } catch {
           // Older engines only fire on window.
         }
-        update()
+        notifyPageLanguage()
         return function () {
           disposed = true
-          try {
-            if (typeof off === 'function') off()
-          } catch {
-            // Already unsubscribed.
-          }
+          var index = pageLanguageListeners.indexOf(update)
+          if (index >= 0) pageLanguageListeners.splice(index, 1)
           if (timer !== null) clearInterval(timer)
           try { observer && observer.disconnect() } catch {}
-          try { window.removeEventListener('languagechange', update) } catch {}
+          try { window.removeEventListener('languagechange', notifyPageLanguage) } catch {}
         }
       }, [])
     }
