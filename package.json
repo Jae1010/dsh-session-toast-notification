@@ -47,6 +47,8 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
+    "docs/screenshots/*.png",
+    "screenshots.json",
     "sounds/*.mp3",
     "README*.md",
     "CHANGELOG.md",

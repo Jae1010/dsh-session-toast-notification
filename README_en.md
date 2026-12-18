@@ -12,6 +12,28 @@ With several sessions running in parallel, the notification carries the session 
 
 On Windows, hovering the DSH system-tray icon also opens a card of unhandled notifications, newest first, even after the toast itself has gone; while any remain (unless muted with the footer's Dismiss for now button), the tray icon itself blinks in place (about once a second).
 
+## Screenshots
+
+Session finished toast:
+
+![Session finished toast](docs/screenshots/1-session-finished.png)
+
+Question toast: answer directly from the option buttons
+
+![Question toast with option buttons](docs/screenshots/2-question-actions.png)
+
+Approval toast: allow once / deny
+
+![Approval toast with allow once and deny buttons](docs/screenshots/3-approval-actions.png)
+
+Hovering the system-tray icon: unhandled notices, newest first (the card is drawn by the tray helper in the real notification style; sample entries)
+
+![Unhandled notice card shown while hovering the system-tray icon](docs/screenshots/4-tray-hover.png)
+
+Settings page:
+
+![Settings page](docs/screenshots/5-settings.png)
+
 ## Install / update
 
 Needs DSH 0.3.0-rc.2 or later (`engines.dsh` is checked at install time); earlier DSH versions are not compatible. Windows 10/11 is fully supported; macOS is beta (see below).

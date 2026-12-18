@@ -12,6 +12,28 @@
 
 同时开多个会话（多个任务并行）时，通知里带会话标题、工作目录、耗时和内容摘要，一眼就能分辨是哪一条。点一下通知直接跳回那个会话。Windows 上鼠标悬停 DSH 的系统托盘图标，还能看到还没处理的会话通知（最新的在最上面）——即使弹窗已经自己消失；还有未处理提醒时，托盘图标本身会约每秒闪一下（在原位显示、隐藏交替），全部处理完就恢复常亮不闪。
 
+## 截图
+
+会话完成弹窗：
+
+![会话完成弹窗](docs/screenshots/1-session-finished.png)
+
+提问弹窗：可以直接点选项回答
+
+![提问弹窗，带选项按钮](docs/screenshots/2-question-actions.png)
+
+授权弹窗：「允许一次 / 拒绝」
+
+![授权弹窗，带允许一次和拒绝按钮](docs/screenshots/3-approval-actions.png)
+
+鼠标悬停系统托盘图标：列出未处理的会话通知，最新的在最上面（卡片由托盘助手按真实通知样式绘制，示例条目）
+
+![鼠标悬停系统托盘图标时显示的未处理提醒卡片](docs/screenshots/4-tray-hover.png)
+
+设置页面：
+
+![设置页面](docs/screenshots/5-settings.png)
+
 ## 安装 / 更新
 
 要求 DSH 0.3.0-rc.2 及以上（`package.json` 的 `engines.dsh` 会在安装时校验）；更早的 DSH 版本不兼容。Windows 10/11 功能完整，macOS 为 beta（见下面「macOS」一节）。
