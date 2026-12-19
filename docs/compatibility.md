@@ -32,7 +32,7 @@
 
 | 平台 | 状态 | 能力 |
 | --- | --- | --- |
-| Windows 10 / 11 | ✅ 完整 | WinRT Toast（三行文字 + 最多 3 个按钮）、MCI 播 mp3/wav（含音量）、`FlashWindowEx` 任务栏闪烁、`dsh-session-toast:` 协议点击回调；悬停系统托盘图标看未处理通知（WinForms + UI Automation 助手，首次用系统自带 .NET Framework 4 `csc.exe` 编译到 `%DSH_HOME%\session-toast\tray-hover\`），有未处理通知时用 `Shell_NotifyIconW(NIM_MODIFY)` 在原托盘项上交替设置原图标与透明 HICON，让图标本身约每秒闪烁一次，清空、静音或退出后恢复原图标。 |
+| Windows 10 / 11 | ✅ 完整 | WinRT Toast（独立 AUMID `com.deepseek.dsh.session-toast`、三行文字 + 最多 3 个按钮）、MCI 播 mp3/wav（含音量）、`FlashWindowEx` 任务栏闪烁、自有 `INotificationActivationCallback` COM 激活器（`toast-activator.ps1`，HKCU 注册 `CustomActivator`，接收正文与按钮的 `background` 激活并原子写入点击文件；正文点击按 `FocusPid` 找到 DSH 主窗口，最小化/隐藏时恢复并用 `SetForegroundWindow` 切到前台后再拉起 `dsh://open`，Win10 若操作中心占前台会先收起它并短暂重试；按钮点击不抬窗口）；旧 `dsh-session-toast:` 协议与 `launch.vbs` 保留作唤醒与兼容。悬停系统托盘图标看未处理通知（WinForms + UI Automation（Windows 11）/ MSAA（Windows 10 经典通知区域工具栏）助手，首次用系统自带 .NET Framework 4 `csc.exe` 编译到 `%DSH_HOME%\session-toast\tray-hover\`），有未处理通知时用 `Shell_NotifyIconW(NIM_MODIFY)` 在原托盘项上交替设置原图标与透明 HICON，让图标本身约每秒闪烁一次，清空、静音或退出后恢复原图标。 |
 | macOS 14+ | 🧪 beta | 只做简单提醒：通知由页面用系统 `Notification` 显示、页面不在时退回 `osascript`；声音走 `/System/Library/Sounds/*.aiff` 与 `afplay`；**没有按钮、没有任务栏闪烁**。代码写完了、逻辑在 harness 里跑过，但没有在真 Mac 上验证过，功能可能不正常。 |
 | Linux | ❌ 未实现 | 宿主本身能跑，但插件里的通知、音频、协议注册全是 Windows/macOS 的实现。 |
 

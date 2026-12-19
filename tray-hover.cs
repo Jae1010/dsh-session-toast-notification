@@ -2,13 +2,14 @@
 //
 // A tiny WinForms process with no taskbar button of its own. The host plugin
 // keeps it fed over stdin with the unhandled notifications (newest first).
-// It watches the DSH tray icon with UI Automation; hovering that icon shows a
+// It watches the DSH tray icon through UI Automation (Windows 11) or MSAA on
+// the classic notification toolbar (Windows 10); hovering that icon shows a
 // small card listing the queued notifications. Clicking a row asks the host
 // to open that session; clicking the compact footer button stops the tray
 // icon blink for the current queue while keeping every listed notification.
 //
 // Links: System.Windows.Forms, System.Drawing, System.Web.Extensions,
-// UIAutomationClient, UIAutomationTypes, WindowsBase. ASCII only: csc on a
+// Accessibility, UIAutomationClient, UIAutomationTypes, WindowsBase. ASCII only: csc on a
 // non-UTF-8 code page would otherwise read the source wrongly.
 
 using System;
@@ -99,7 +100,11 @@ namespace DshTrayHover
         const uint SWP_NOZORDER = 0x0004;
         const uint SWP_NOOWNERZORDER = 0x0200;
         const uint SWP_SHOWWINDOW = 0x0040;
+        const uint GW_CHILD = 5;
+        const uint GW_HWNDNEXT = 2;
 
+        [DllImport("oleacc.dll")]
+        static extern int AccessibleObjectFromWindow(IntPtr hwnd, uint idObject, ref Guid riid, [MarshalAs(UnmanagedType.Interface)] out object ppvObject);
         [DllImport("user32.dll")]
         static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
         [DllImport("user32.dll")]
@@ -677,13 +682,12 @@ namespace DshTrayHover
                     catch { }
                     return true;
                 }, IntPtr.Zero);
-                // Windows 10 keeps tray icons in a classic toolbar; Windows 11
-                // exposes them under the XAML input site. Both are scoped, quick
-                // subtrees: never search the whole desktop (that hangs for long).
+                // Windows 11 exposes tray icons under the XAML input site. Its
+                // UIA subtree is scoped and quick: never search the whole
+                // desktop (that hangs for long).
                 IntPtr notify = FindWindowEx(tray, IntPtr.Zero, "TrayNotifyWnd", null);
                 IntPtr pager = FindWindowEx(notify, IntPtr.Zero, "SysPager", null);
                 IntPtr toolbar = FindWindowEx(pager, IntPtr.Zero, "ToolbarWindow32", null);
-                if (toolbar != IntPtr.Zero) scopes.Add(toolbar);
                 for (int i = 0; i < scopes.Count; i++)
                 {
                     try
@@ -695,6 +699,48 @@ namespace DshTrayHover
                     }
                     catch { }
                 }
+                // Windows 10 keeps tray icons in a classic toolbar. That
+                // toolbar has no UIA children, and FindWindowEx can miss it,
+                // so walk the SysPager children and read the icons through
+                // MSAA (IAccessible) instead.
+                List<IntPtr> toolbars = new List<IntPtr>();
+                if (toolbar != IntPtr.Zero) toolbars.Add(toolbar);
+                if (pager != IntPtr.Zero)
+                {
+                    IntPtr child = GetWindow(pager, GW_CHILD);
+                    while (child != IntPtr.Zero)
+                    {
+                        StringBuilder cls = new StringBuilder(128);
+                        GetClassName(child, cls, 128);
+                        if (string.Equals(cls.ToString(), "ToolbarWindow32", StringComparison.OrdinalIgnoreCase) && !toolbars.Contains(child))
+                        {
+                            toolbars.Add(child);
+                        }
+                        child = GetWindow(child, GW_HWNDNEXT);
+                    }
+                }
+                if (toolbars.Count == 0 && notify != IntPtr.Zero)
+                {
+                    EnumChildWindows(notify, delegate(IntPtr hwnd, IntPtr param)
+                    {
+                        try
+                        {
+                            StringBuilder cls = new StringBuilder(128);
+                            GetClassName(hwnd, cls, 128);
+                            if (string.Equals(cls.ToString(), "ToolbarWindow32", StringComparison.OrdinalIgnoreCase) && !toolbars.Contains(hwnd))
+                            {
+                                toolbars.Add(hwnd);
+                            }
+                        }
+                        catch { }
+                        return true;
+                    }, IntPtr.Zero);
+                }
+                for (int i = 0; i < toolbars.Count; i++)
+                {
+                    Rectangle found = SearchClassicTrayChildren(toolbars[i]);
+                    if (!found.IsEmpty) return found;
+                }
             }
             catch { }
             return Rectangle.Empty;
@@ -705,6 +751,44 @@ namespace DshTrayHover
             string target = (trayName ?? "").Trim();
             if (target.Length == 0) target = "DeepSeek Harness";
             return name.IndexOf(target, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        Rectangle SearchClassicTrayChildren(IntPtr toolbar)
+        {
+            object raw = null;
+            try
+            {
+                Guid iid = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+                int hr = AccessibleObjectFromWindow(toolbar, 0xFFFFFFFC, ref iid, out raw);
+                if (hr != 0 || raw == null) return Rectangle.Empty;
+                Accessibility.IAccessible accessible = raw as Accessibility.IAccessible;
+                if (accessible == null) return Rectangle.Empty;
+                int count = accessible.accChildCount;
+                for (int i = 1; i <= count; i++)
+                {
+                    string name = "";
+                    try { name = (accessible.get_accName(i) ?? "").Trim(); }
+                    catch { continue; }
+                    if (name.Length == 0 || !MatchesTrayName(name)) continue;
+                    int x = 0, y = 0, w = 0, h = 0;
+                    try { accessible.accLocation(out x, out y, out w, out h, i); }
+                    catch { continue; }
+                    if (w <= 0 || h <= 0) continue;
+                    foundTrayClass = "ToolbarWindow32";
+                    foundTrayName = name;
+                    return new Rectangle(x, y, w, h);
+                }
+            }
+            catch { }
+            finally
+            {
+                if (raw != null && Marshal.IsComObject(raw))
+                {
+                    try { Marshal.ReleaseComObject(raw); }
+                    catch { }
+                }
+            }
+            return Rectangle.Empty;
         }
 
         Rectangle SearchTrayChildren(AutomationElement parent, int depth)
@@ -773,7 +857,7 @@ namespace DshTrayHover
         {
             if (iconRefreshing) return;
             iconRefreshing = true;
-            // Walking the taskbar's UIA tree can take hundreds of milliseconds.
+            // Walking the taskbar's UIA/MSAA tree can take hundreds of milliseconds.
             // Keep it off the UI thread so the tray blink keeps ticking on time.
             ThreadPool.QueueUserWorkItem(delegate
             {

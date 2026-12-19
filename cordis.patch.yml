@@ -2,7 +2,7 @@
     - id: dsh-session-toast-notification
       name: dsh-session-toast-notification
       config:
-        appId: com.deepseek.dsh
+        appId: com.deepseek.dsh.session-toast
         language: auto
         includeSubagents: false
         snippet: true
@@ -59,4 +59,3 @@
         # It stays a config key so tests can exercise the macOS path elsewhere.
         # platform: darwin
         debug: false
-

@@ -116,7 +116,7 @@ bash · 要删除构建产物目录
 - goal 模式（自动连续多轮）只在最后一轮（目标完成 / 受阻）弹一次，中间每轮都弹就是刷屏
 - 音量与静音时段按「完成 / 提问 / 授权」三类分别设置：音量 0 或落在静音时段内时，该通知只显示不发声
 - 弹窗的同时闪烁任务栏图标（`flashTaskbar`，默认开）：用 `FlashWindowEx` 让任务栏按钮一直闪，切到窗口就停；窗口本来在前台时不闪，闪烁失败也不影响通知
-- 通知归属 DeepSeek Harness：受系统免打扰（Windows 专注助手 / macOS 专注模式）和「按应用通知设置」控制；被系统静音时插件不会重试
+- 通知横幅归属 DeepSeek Harness：受系统免打扰（Windows 专注助手 / macOS 专注模式）和「按应用通知设置」控制；被系统静音时插件不会重试。提示音由插件直接播放文件，不走系统通知音，所以系统压制横幅时声音仍会响
 - 同一会话的后续通知共用一个 Tag（会话 id 前 64 位），不会无限堆叠
 
 ## 在插件页面里设置
@@ -166,7 +166,7 @@ bash · 要删除构建产物目录
 
 | 下拉里的名字 | 配置文件里的值 | 来源 |
 | --- | --- | --- |
-| 默认 / 提醒 / 邮件 | `default` / `reminder` / `mail` | Windows 系统通知音（走通知 API 播放） |
+| 默认 / 提醒 / 邮件 | `default` / `reminder` / `mail` | Windows 系统自带的通知音色（读取系统 WAV 后由插件直接播放） |
 | 无声 | `silent` | 不响 |
 | 终端响铃 | `terminal-bell` | `sounds/terminal-bell.mp3`，Claude Code 那种终端 bell 的手感 |
 | 编辑撤回 | `edits-undone` | `sounds/edits-undone.mp3` |
@@ -177,7 +177,7 @@ bash · 要删除构建产物目录
 | 成功 | `success` | `sounds/success.mp3` |
 | 任务完成 | `task-completed` | `sounds/task-completed.mp3` |
 
-自带音效是 mp3，用 Windows 的 MCI（`mciSendString`）播放，最长截到 6 秒；播放时通知本身是静音的，声音由文件提供，所以开「勿扰」时通知不弹、声音仍会响。
+自带音效是 mp3，用 Windows 的 MCI（`mciSendString`）播放，最长截到 6 秒；三个系统通知音也读取 `%WINDIR%\Media` 里对应的系统 WAV 走同一条播放链路，不受 Windows 专注助手或全屏应用压制系统通知音的影响。播放时通知本身是静音的，声音由文件提供，所以开「勿扰」时通知不弹、声音仍会响。
 
 ## 自定义提示音
 
@@ -195,7 +195,7 @@ bash · 要删除构建产物目录
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `appId` | `com.deepseek.dsh` | 通知归属的 AppUserModelID，决定通知显示在哪个应用名下 |
+| `appId` | `com.deepseek.dsh.session-toast` | 通知归属的 AppUserModelID；旧值 `com.deepseek.dsh` 会自动映射到插件自己的通知身份 |
 | `language` | `auto` | 通知文案语言，`auto` / `zh` / `en` |
 | `includeSubagents` | `false` | 是否为子代理会话也弹窗 |
 | `snippet` | `true` | 是否在通知里显示内容摘要（约 110 字） |
@@ -252,7 +252,7 @@ macOS 上用的是另一条链路，因为普通进程没法像 Windows 那样�
 - **macOS 上授权请求不再被插件接管**：没有按钮可点，插件只提醒并把请求原样交回应用内卡片，不会白等 180 秒
 - **「弹窗内回复」这条开关在 macOS 上禁用**，并提示仅 Windows 支持
 - **任务栏闪烁不做**：macOS 不允许一个进程去闪别的应用的窗口，`flashTaskbar` 在 macOS 上无效果；设置面板里这条开关会显示为禁用，并提示仅 Windows 支持
-- **托盘悬停不做**：系统托盘悬停卡片是 Windows 专用的 WinForms + UI Automation 助手；macOS 上 `trayHover` 开关禁用，悬停图标不会列出未处理通知
+- **托盘悬停不做**：系统托盘悬停卡片是 Windows 专用的 WinForms + UI Automation / MSAA 助手；macOS 上 `trayHover` 开关禁用，悬停图标不会列出未处理通知
 - **点击跳会话依赖页面在跑**：窗口关着时只有 osascript 通知，点它不会切会话
 - **通知权限**：第一次用到时 macOS 会问一次；在「系统设置 → 通知」里把 DSH 关掉后就没有通知了
 - **未在真机上验证过**：这段是在 Windows 上按 AppleScript / `afplay` / Web Notifications 的行为写的，只用测试脚本跑过队列、领取、声音路由与静音逻辑；真机上如果有偏差，把 `debug` 打开后的日志发我
@@ -262,16 +262,16 @@ macOS 上用的是另一条链路，因为普通进程没法像 Windows 那样�
 - 一个插件包两半：Host 半（`index.js`）负责事件、文案和弹窗；浏览器半（`client.js`）负责“点通知之后把页面切到那个会话”
 - 弹窗走 Windows PowerShell 5.1 + WinRT（PowerShell 7 加载不到通知类型），脚本 `toast.ps1` 以 base64 传入 JSON 载荷，用 DOM API 建 XML，不拼字符串
 - 会话标题取自 `ctx.sessionTitle`，耗时来自 `running → idle` 的时间差，结束状态与摘要来自 `session/event` 里的 `turn/end` 与 `assistant/message` 缓存
-- 点通知的链路：通知带 `activationType="protocol"` + `launch="dsh-session-toast:?session=<id>"` → 协议注册指向 `wscript.exe //B //Nologo launch.vbs "%1"`（插件激活时用 `reg.exe` 写注册表；`wscript` 是 GUI 进程，从它启动才不会闪黑窗）→ `launch.vbs` 直接把这条 URL 写进 `%TEMP%\dsh-session-toast-pending.txt` 并拉起 `dsh://open` → 页面里的 `client.js` 一直挂着一个长轮询 `GET /dsh-session-toast-v2/pending?wait=20000`，宿主用 `fs.watch` 盯着那个文件、一落盘就立刻回包 → 取到 id 就调 `ctx.uiWorkspace.openSession(id)` → `POST /dsh-session-toast-v2/ack` 回报成败（只在 debug 日志里可见）
+- 点通知的链路：通知以自己的 AppUserModelID `com.deepseek.dsh.session-toast` 发出，正文带 `activationType="background"` + `launch="dsh-session-toast:?session=<id>"`，按钮带同类的授权或答题参数。插件启用时在 HKCU 注册这个通知身份、图标与自定义 COM 激活器（`toast-activator.ps1`，纯 ASCII、由 PowerShell 5.1 运行），并预热一个隐藏的常驻激活器（带宿主传入的 Electron 主进程号 `-FocusPid`）；`toast.ps1` 每次弹通知也会幂等刷新注册。Windows 把正文或按钮点击交给 COM 激活器，它先把参数原子写入 `%TEMP%\dsh-session-toast-pending.txt`；正文点击会先按 `FocusPid` 找到 DSH 主窗口（必要的话从最小化/隐藏恢复），用 `SetForegroundWindow` 把窗口带到前台（Win10 上如果操作中心占着前台，会先收起操作中心并短暂重试），再拉起 `dsh://open` 唤醒 DSH，按钮点击（带 `action=`）不抢窗口。页面里的 `client.js` 一直挂着长轮询 `GET /dsh-session-toast-v2/pending?wait=20000`，宿主用 `fs.watch` 盯着文件并领取点击 → 正文由 `ctx.uiWorkspace.openSession(id)` 切会话，按钮按原有 `/decide`、`/ack` 链路处理（失败原因只在 debug 日志里可见）。Win10 19045 上未打包应用的 `protocol` toast 激活不可靠，强制走协议还可能被 DSH 自己 AUMID 的激活器截走，所以新的点击依赖自己的 COM 激活器；`dsh-session-toast:` 协议与 `launch.vbs` 仍保留，用来兼容旧通知和唤醒 DSH。
 - 为什么这条链路不慢：点击处理器只做「写一个文件 + 拉起 `dsh://open`」两件事，全程在 `wscript` 里（约 60 毫秒）。1.0.1 及以前是 `launch.vbs` 起一个 PowerShell 再写文件（冷启动约 860 毫秒），加上页面每 1.5 秒一次的轮询，单击到切会话接近 2 秒。现在没有 PowerShell、也没有等待下一次轮询，实测点击到页面收到会话 id 约 0.25 秒。`jump.ps1` 保留给旧版注册表条目（老安装的注册表命令也没变，仍指向 `launch.vbs`，所以升级后不用重新注册就变快）
 - 路由路径带版本号：升级插件时旧代码代仍会占着自己的路由，直到 DSH 重启，所以新代码用新路径，浏览器半先探新路径再回落旧路径
 - 插件页面的开关走同一条路由：`GET/POST /dsh-session-toast-v2/settings` 读写设置，「试听」走 `POST …/preview`，「选择文件」走 `POST …/pick`（宿主进程里拉起 PowerShell 的原生文件框）；面板注册在 `plugins.bundle.config` 槽位（key 为包名 `dsh-session-toast-notification`），用平台自带的 `react` 手写渲染，不依赖其它插件
 - “你在看哪个会话”来自浏览器半：它注册一个渲染 `null` 的小组件到会话作用域的 `conversation.session.header.utilities` 槽位，拿到当前会话 id 后，在窗口聚焦 / 失焦 / 标签页可见性变化时 `POST /dsh-session-toast-v2/presence` 上报 `{sessionId, focused, visible}`；宿主侧记录最近一次上报（120 秒内有效）
-- 授权通知上的按钮：宿主先把 `approval/request` 挂起（这是 waterfall 事件，返回结果即接管、调 `next()` 才交回应用内），按钮用 `activationType="protocol"` 指向 `dsh-session-toast:?action=allow|deny&call=<id>`，点击后 `launch.vbs` 写 pending 文件（带 action 时不拉起窗口），页面从长轮询里取到就 `POST /dsh-session-toast-v2/decide`；超时或请求被取消则自动 `next()`，按钮不会让 agent 卡死
-- 音量：Windows 的系统通知音无法带音量，所以 `toast.ps1` 把三个系统音映射到 `%WINDIR%\Media\Windows Notify *.wav`，与自带 mp3、自定义文件统一用 MCI 播放，并在 `volume < 100` 时发 `setaudio <alias> volume to <volume*10>`
+- 授权通知上的按钮：宿主先把 `approval/request` 挂起（这是 waterfall 事件，返回结果即接管、调 `next()` 才交回应用内），按钮用 `activationType="background"` 携带 `dsh-session-toast:?action=allow|deny&call=<id>`；点击经自定义 COM 激活器写 pending 文件（带 action 时不拉起窗口），页面从长轮询里取到就 `POST /dsh-session-toast-v2/decide`；超时或请求被取消则自动 `next()`，按钮不会让 agent 卡死
+- 音量：Windows 的系统通知音无法带音量，而且 Windows 会在专注助手或全屏应用期间压制它自己的通知音，所以 `toast.ps1` 把三个系统音映射到 `%WINDIR%\Media\Windows Notify *.wav`，与自带 mp3、自定义文件统一用 MCI 直接播放（任何音量都不依赖系统通知音），并在 `volume < 100` 时发 `setaudio <alias> volume to <volume*10>` 调整音量
 - 自定义音效：宿主把 `custom:<名字>` 或自带音效 id 解析成 `file:<路径>` 交给 `toast.ps1`，脚本把通知音频设为静音后用 MCI（`winmm.mciSendString`）播放，播放完才退出，所以短促的提示音不会被截断
 - goal 模式：在 `session/event` 里跟 `goal/change` 事件拿到该会话的 phase，`active` 期间不弹，`complete` / `blocked` 那一轮把标题换成「🎯 目标完成」/「⛔ 目标受阻」
-- 托盘悬停卡片：Win10/11 的系统托盘属于资源管理器，普通插件进程没法直接往 DSH 的托盘图标上挂鼠标事件。所以宿主半在内存里维护一份未处理通知队列（上限 60 条，每条记 `seq` 作为时间顺序；同一提问批次换到下一题时沿用同一 key 并刷新为新序号），再运行一个无任务栏按钮的 WinForms 小助手 `tray-hover.cs`。助手由系统自带的 .NET Framework 4 `csc.exe` 在第一次用到时编译到 `%DSH_HOME%\session-toast\tray-hover\tray-hover-<源码哈希>.exe`，随插件启用，关闭开关、插件停用或宿主退出时结束；它用 UI Automation 找到 DSH 的系统托盘按钮，按光标位置判断悬停并显示卡片，通过 stdin/stdout 一行一条 JSON 跟宿主通信（宿主推队列，助手回报 `open` 会话 id）。宿主用与 Toast 跳转相同的 `launch.vbs` + `dsh://open` 链路打开会话；因为点击落在助手进程里，助手会在回传 `open` 前按宿主提供的 DSH 窗口进程号找到主窗口，恢复最小化/隐藏的窗口并调用 `SetForegroundWindow` 把 DSH 切到前台（只靠 `dsh://open` 时 Windows 常因前台锁只切会话、不抬窗口）。`GET /dsh-session-toast-v2/tray` 也能读到这份队列，供测试和排查。卡片每行的彩色状态图标是预先用 Segoe UI Emoji 渲制的 4×3 精灵图（48px 透明 PNG，整张以 Base64 内嵌在 `tray-hover.cs` 里），按宿主按原始状态算出的 `tone` 选格绘制——GDI+ 的 `DrawString` 画不了彩色 emoji，内嵌精灵图就不用求运行环境有彩色字体，字形也与弹窗一致；图标后的状态词、`·` 与标题用同一深色字体连续排开。队列非空时助手直接向 Electron 的托盘宿主窗口（`Electron_NotifyIconHostWindow`）发送 `Shell_NotifyIconW(NIM_MODIFY)`，在原托盘项上交替设置原始 HICON（从 DSH 的 `resources\tray.ico` 载入）和完全透明的 HICON，每 600 毫秒翻转一次，约 1 秒一个周期；图标大小、位置和托盘点击行为都不变，也不叠加额外窗口或遮罩。助手通过 `focusPid`（宿主提供的 Electron 主进程号）和 `Shell_NotifyIconGetRect` 找到并定位真实托盘项，用 UIA 找到 `SystemTray.NormalButton` 判断悬停。右下角「暂不处理」是紧凑的圆角药丸按钮（悬停时加深底色），只命中按钮矩形；点击只把闪烁静音（`blinkMuted`）并恢复原图标，卡片和队列都不动，直到鼠标真的离开图标才收起卡片；条目签名变化或出现新 key 时复位静音并重新闪烁。清空队列、关闭 `trayHover` 或插件停用时恢复原图标；宿主关闭助手 stdin 让它自己恢复图标，2 秒内没退出才强制结束。卡片按每次内容尺寸重设圆角窗体区域，避免窗口变大后仍被初始 `300×300` 的旧区域裁掉
+- 托盘悬停卡片：Win10/11 的系统托盘属于资源管理器，普通插件进程没法直接往 DSH 的托盘图标上挂鼠标事件。所以宿主半在内存里维护一份未处理通知队列（上限 60 条，每条记 `seq` 作为时间顺序；同一提问批次换到下一题时沿用同一 key 并刷新为新序号），再运行一个无任务栏按钮的 WinForms 小助手 `tray-hover.cs`。助手由系统自带的 .NET Framework 4 `csc.exe` 在第一次用到时编译到 `%DSH_HOME%\session-toast\tray-hover\tray-hover-<源码哈希>.exe`，随插件启用，关闭开关、插件停用或宿主退出时结束；它用 UI Automation（Windows 11）或 MSAA（Windows 10 的经典通知区域工具栏）找到 DSH 的系统托盘按钮，按光标位置判断悬停并显示卡片，通过 stdin/stdout 一行一条 JSON 跟宿主通信（宿主推队列，助手回报 `open` 会话 id）。宿主用与 Toast 跳转相同的 `launch.vbs` + `dsh://open` 链路打开会话；因为点击落在助手进程里，助手会在回传 `open` 前按宿主提供的 DSH 窗口进程号找到主窗口，恢复最小化/隐藏的窗口并调用 `SetForegroundWindow` 把 DSH 切到前台（只靠 `dsh://open` 时 Windows 常因前台锁只切会话、不抬窗口）。`GET /dsh-session-toast-v2/tray` 也能读到这份队列，供测试和排查。卡片每行的彩色状态图标是预先用 Segoe UI Emoji 渲制的 4×3 精灵图（48px 透明 PNG，整张以 Base64 内嵌在 `tray-hover.cs` 里），按宿主按原始状态算出的 `tone` 选格绘制——GDI+ 的 `DrawString` 画不了彩色 emoji，内嵌精灵图就不用求运行环境有彩色字体，字形也与弹窗一致；图标后的状态词、`·` 与标题用同一深色字体连续排开。队列非空时助手直接向 Electron 的托盘宿主窗口（`Electron_NotifyIconHostWindow`）发送 `Shell_NotifyIconW(NIM_MODIFY)`，在原托盘项上交替设置原始 HICON（从 DSH 的 `resources\tray.ico` 载入）和完全透明的 HICON，每 600 毫秒翻转一次，约 1 秒一个周期；图标大小、位置和托盘点击行为都不变，也不叠加额外窗口或遮罩。助手通过 `focusPid`（宿主提供的 Electron 主进程号）和 `Shell_NotifyIconGetRect` 找到并定位真实托盘项，用 UIA 找到 `SystemTray.NormalButton`（Windows 11）或 MSAA 读取经典工具栏图标（Windows 10）来判断悬停。右下角「暂不处理」是紧凑的圆角药丸按钮（悬停时加深底色），只命中按钮矩形；点击只把闪烁静音（`blinkMuted`）并恢复原图标，卡片和队列都不动，直到鼠标真的离开图标才收起卡片；条目签名变化或出现新 key 时复位静音并重新闪烁。清空队列、关闭 `trayHover` 或插件停用时恢复原图标；宿主关闭助手 stdin 让它自己恢复图标，2 秒内没退出才强制结束。卡片按每次内容尺寸重设圆角窗体区域，避免窗口变大后仍被初始 `300×300` 的旧区域裁掉
 - 什么时候从托盘队列移除：点通知真正打开会话（`POST …/ack` 成功）、答完最后一道题、点授权按钮且回执成功时移除对应条目；浏览器上报「正在看这个会话且窗口聚焦」时移除该会话的所有条目；关掉 `trayHover` 开关清空全部。只点「暂不处理」（仅停掉闪烁，卡片和条目都保留）或成功打开会话前的失败回执都不移除，避免还没处理就从列表里消失
 
 ## 资源占用

@@ -17,12 +17,74 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# Windows notification events cannot carry a volume, so a level below 100 is
-# played from the matching Media file instead, through MCI.
+# Windows can silence its own toast sounds in Do Not Disturb or while a
+# full-screen app is active, and notification events cannot carry a volume.
+# Play the matching Media file through MCI for every volume instead.
 $SYSTEM_SOUND_FILES = @{
   'ms-winsoundevent:Notification.Default'  = 'Windows Notify System Generic.wav'
   'ms-winsoundevent:Notification.Reminder' = 'Windows Notify Calendar.wav'
   'ms-winsoundevent:Notification.Mail'     = 'Windows Notify Email.wav'
+}
+
+# Windows 10 does not dispatch an unpackaged app's protocol toast activation
+# reliably, so clicks arrive through this AUMID's CustomActivator COM server.
+# The DSH shell owns com.deepseek.dsh and its activator drops ours; use our own.
+$LEGACY_TOAST_APP_ID = 'com.deepseek.dsh'
+$OWN_TOAST_APP_ID = 'com.deepseek.dsh.session-toast'
+$TOAST_ACTIVATOR_CLSID = '{88A7E2D8-54F6-4BF5-89A0-B19CD6D51157}'
+$TOAST_DISPLAY_NAME = 'DeepSeek Harness Notifications'
+
+function Resolve-ToastAppId([string] $Requested) {
+  if ([string]::IsNullOrWhiteSpace($Requested) -or $Requested -eq $LEGACY_TOAST_APP_ID) { return $OWN_TOAST_APP_ID }
+  return $Requested
+}
+
+function Set-RegistryString($Key, [string] $Name, [string] $Value) {
+  $existing = $Key.GetValue($Name)
+  if ($existing -isnot [string] -or $existing -cne $Value) {
+    $Key.SetValue($Name, $Value, [Microsoft.Win32.RegistryValueKind]::String)
+  }
+}
+
+# Register (and refresh) our own AUMID identity, logo, and COM local server.
+# Current-user only; every part is best effort so registration trouble cannot
+# stop the notification itself.
+function Register-ToastActivator([string] $AppId) {
+  $activator = Join-Path $PSScriptRoot 'toast-activator.ps1'
+  if (-not (Test-Path -LiteralPath $activator)) { return }
+  $appKey = $null
+  $serverKey = $null
+  try {
+    $hkcu = [Microsoft.Win32.Registry]::CurrentUser
+    $appKey = $hkcu.CreateSubKey('Software\Classes\AppUserModelId\' + $AppId)
+    if (-not $appKey) { return }
+    Set-RegistryString $appKey 'DisplayName' $TOAST_DISPLAY_NAME
+    Set-RegistryString $appKey 'CustomActivator' $TOAST_ACTIVATOR_CLSID
+    $icon = Join-Path $PSScriptRoot 'toast-icon.png'
+    if (Test-Path -LiteralPath $icon) { Set-RegistryString $appKey 'IconUri' $icon }
+
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (-not (Test-Path -LiteralPath $ps)) { $ps = Join-Path $PSHOME 'powershell.exe' }
+    $conhost = Join-Path $env:SystemRoot 'System32\conhost.exe'
+    $tempDir = [IO.Path]::GetTempPath()
+    if (-not [string]::IsNullOrWhiteSpace($env:DSH_SESSION_TOAST_TMP)) { $tempDir = $env:DSH_SESSION_TOAST_TMP }
+    $pending = Join-Path $tempDir 'dsh-session-toast-pending.txt'
+    $tail = '-File "' + $activator + '" -PendingFile "' + $pending + '"'
+    if (Test-Path -LiteralPath $conhost) {
+      $server = '"' + $conhost + '" --headless "' + $ps + '" -NoProfile -NonInteractive -ExecutionPolicy Bypass ' + $tail
+    } else {
+      $server = '"' + $ps + '" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass ' + $tail
+    }
+    $serverKey = $hkcu.CreateSubKey('Software\Classes\CLSID\' + $TOAST_ACTIVATOR_CLSID + '\LocalServer32')
+    if ($serverKey) { Set-RegistryString $serverKey '' $server }
+  }
+  catch {
+    [Console]::Error.WriteLine('toast activator registration failed: ' + $_.Exception.Message)
+  }
+  finally {
+    if ($serverKey) { $serverKey.Dispose() }
+    if ($appKey) { $appKey.Dispose() }
+  }
 }
 
 # Taskbar flashing is the only way a background app can ask for attention in
@@ -140,9 +202,11 @@ try {
   if ($duration -eq 'long') { $toast.SetAttribute('duration', 'long') }
   else { $toast.SetAttribute('duration', 'short') }
 
-  # Clicking the body activates `launch` through the given activation type;
-  # the plugin registers a `dsh-session-toast:` protocol for that.
+  # Clicking the body reaches our CustomActivator with `launch` as the invoked
+  # arguments. The old protocol mode is remapped for toasts queued by a host
+  # from before the activator existed; that is the only mode it supported.
   $activationType = [string]$data.activationType
+  if ($activationType -eq 'protocol') { $activationType = 'background' }
   $launch = [string]$data.launch
   if (-not [string]::IsNullOrWhiteSpace($activationType)) { $toast.SetAttribute('activationType', $activationType) }
   if (-not [string]::IsNullOrWhiteSpace($launch)) { $toast.SetAttribute('launch', $launch) }
@@ -168,17 +232,25 @@ try {
     throw 'notification payload contains no text line'
   }
 
+  $volume = 100
+  try {
+    if ($null -ne $data.volume) { $volume = [Math]::Max(0, [Math]::Min(100, [int]$data.volume)) }
+  }
+  catch {
+    $volume = 100
+  }
+
   # Actions come after <audio>; the schema drops an out-of-order element.
   $audio = $xml.CreateElement('audio')
   $sound = [string]$data.sound
-  # `file:<path>` means "play this file instead of a system sound": the toast
-  # itself stays silent and the file is played after it is shown. MCI handles
-  # both wav and mp3, which SoundPlayer cannot do.
+  # `file:<path>` means "play this file instead": mapped system events use
+  # their Windows Media clip (see above), and the toast stays silent. Both
+  # play after the toast is shown through MCI, which handles wav and mp3.
   $soundFile = ''
   if ($sound -like 'file:*') {
     $soundFile = $sound.Substring(5)
   }
-  elseif (-not [string]::IsNullOrWhiteSpace($sound) -and $sound -ne 'silent' -and $volume -lt 100) {
+  elseif (-not [string]::IsNullOrWhiteSpace($sound) -and $sound -ne 'silent') {
     $mapped = $SYSTEM_SOUND_FILES[$sound]
     if ($mapped) {
       $candidate = Join-Path (Join-Path $env:WINDIR 'Media') $mapped
@@ -210,20 +282,11 @@ $actions = @($data.actions) | Where-Object { $_ -ne $null }
       $action = $xml.CreateElement('action')
       $action.SetAttribute('content', $label)
       $action.SetAttribute('arguments', $arguments)
-      # A protocol button runs our handler exactly like a click on the body.
-      $action.SetAttribute('activationType', 'protocol')
+      # The action arguments reach our COM activator exactly like a body click.
+      $action.SetAttribute('activationType', 'background')
       $actionsNode.AppendChild($action) | Out-Null
     }
   }
-
-  $volume = 100
-  try {
-    if ($null -ne $data.volume) { $volume = [Math]::Max(0, [Math]::Min(100, [int]$data.volume)) }
-  }
-  catch {
-    $volume = 100
-  }
-
 
   $notification = New-Object Windows.UI.Notifications.ToastNotification $xml
   $tag = [string]$data.tag
@@ -232,7 +295,10 @@ $actions = @($data.actions) | Where-Object { $_ -ne $null }
   if (-not [string]::IsNullOrWhiteSpace($group)) { $notification.Group = $group }
 
   $appId = [string]$data.appId
-  if ([string]::IsNullOrWhiteSpace($appId)) { $appId = 'com.deepseek.dsh' }
+  $appId = Resolve-ToastAppId $appId
+  # Harnesses redirect the hand-off file to scratch space; registering that
+  # temporary path would replace the user's real click target.
+  if ([string]::IsNullOrWhiteSpace($env:DSH_SESSION_TOAST_TMP)) { Register-ToastActivator $appId }
 
   $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId)
   $started = Get-Date

@@ -41,6 +41,8 @@
     "index.js",
     "client.js",
     "toast.ps1",
+    "toast-activator.ps1",
+    "toast-icon.png",
     "jump.ps1",
     "launch.vbs",
     "tray-hover.cs",
@@ -52,6 +54,7 @@
     "sounds/*.mp3",
     "README*.md",
     "CHANGELOG.md",
+    "THIRD-PARTY-NOTICES.md",
     "LICENSE"
   ],
   "scripts": {

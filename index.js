@@ -7,7 +7,7 @@
 // working directory and turn outcome so parallel sessions stay
 // distinguishable, and clicking one jumps straight back to that session.
 
-import { spawn, spawnSync } from 'node:child_process'
+import { execFile, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, watch } from 'node:fs'
 import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
@@ -18,14 +18,28 @@ import { fileURLToPath } from 'node:url'
 const POWERSHELL = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
 const REG = 'C:\\Windows\\System32\\reg.exe'
 const WSCRIPT = 'C:\\Windows\\System32\\wscript.exe'
+const CONHOST = 'C:\\Windows\\System32\\conhost.exe'
+const TASKKILL = 'C:\\Windows\\System32\\taskkill.exe'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const TOAST_SCRIPT = join(HERE, 'toast.ps1')
 const JUMP_SCRIPT = join(HERE, 'jump.ps1')
 const TRAY_HELPER_SOURCE = join(HERE, 'tray-hover.cs')
+const TOAST_ACTIVATOR_SCRIPT = join(HERE, 'toast-activator.ps1')
+const TOAST_ICON = join(HERE, 'toast-icon.png')
 // A URL handler starts from Explorer, where a console program flashes a black
 // window before it manages to hide itself. wscript is a GUI process, so it can
 // start PowerShell hidden and the click stays silent.
 const LAUNCH_SCRIPT = join(HERE, 'launch.vbs')
+/**
+ * A toast posted under its own AUMID can name a COM activator that receives
+ * every click on both Windows 10 and 11. The DSH shell's com.deepseek.dsh
+ * would route activation to DSH's own activator instead, so use a dedicated
+ * identity and register it under HKCU when the plugin activates.
+ */
+const LEGACY_TOAST_APP_ID = 'com.deepseek.dsh'
+const OWN_TOAST_APP_ID = 'com.deepseek.dsh.session-toast'
+const TOAST_ACTIVATOR_CLSID = '{88A7E2D8-54F6-4BF5-89A0-B19CD6D51157}'
+const TOAST_DISPLAY_NAME = 'DeepSeek Harness Notifications'
 /**
  * The version this process actually loaded. It is echoed by the settings route
  * so a running install can be told apart from the checkout on disk.
@@ -114,7 +128,7 @@ const STATE_LIMIT = 200
 const TRAY_LIMIT = 60
 
 const DEFAULTS = {
-  appId: 'com.deepseek.dsh',
+  appId: OWN_TOAST_APP_ID,
   /**
    * Which notification backend to use. Defaults to the running platform; the
    * config key exists so the test harness can exercise the macOS path on
@@ -750,7 +764,7 @@ export function apply(ctx, config) {
     const id = encodeURIComponent(callId)
     return options.slice(0, 3).map((label, index) => ({
       label: truncate(clean(label), QUESTION_LABEL_LIMIT),
-      activationType: 'protocol',
+      activationType: 'background',
       arguments: `${PROTOCOL}:?action=answer&call=${id}&index=${index}&step=${at}`,
     })).filter((action) => action.label !== '')
   }
@@ -915,7 +929,7 @@ export function apply(ctx, config) {
         }
         const libs = [
           'mscorlib.dll', 'System.dll', 'System.Core.dll', 'System.Drawing.dll',
-          'System.Windows.Forms.dll', 'System.Web.Extensions.dll',
+          'System.Windows.Forms.dll', 'System.Web.Extensions.dll', 'Accessibility.dll',
           'WPF\\UIAutomationClient.dll', 'WPF\\UIAutomationTypes.dll', 'WPF\\WindowsBase.dll',
         ]
         const built = spawnSync(csc, [
@@ -1296,12 +1310,15 @@ export function apply(ctx, config) {
   function approvalActions(callId) {
     const id = encodeURIComponent(callId)
     return [
-      { label: strings.allowOnce, activationType: 'protocol', arguments: `${PROTOCOL}:?action=allow&call=${id}` },
-      { label: strings.deny, activationType: 'protocol', arguments: `${PROTOCOL}:?action=deny&call=${id}` },
+      { label: strings.allowOnce, activationType: 'background', arguments: `${PROTOCOL}:?action=allow&call=${id}` },
+      { label: strings.deny, activationType: 'background', arguments: `${PROTOCOL}:?action=deny&call=${id}` },
     ]
   }
 
-  if (settings.clickToOpen !== false && !isMac) installJumpTarget(log)
+  if (settings.clickToOpen !== false && !isMac) {
+    installJumpTarget(log)
+    installToastActivator(log, toastAppId(settings.appId))
+  }
 
   // The plugin page reads and writes its switches here, so the route stays
   // registered even when click-to-open is off; only the jump wiring is
@@ -1396,7 +1413,10 @@ export function apply(ctx, config) {
     report(`webServer unavailable ${describeError(error)}`)
   }
   try {
-    ctx.effect?.(() => () => stopTrayHelper())
+    ctx.effect?.(() => () => {
+      stopTrayHelper()
+      stopToastActivator()
+    })
   } catch (error) {
     report(`tray effect unavailable ${describeError(error)}`)
   }
@@ -1517,7 +1537,7 @@ export function apply(ctx, config) {
     const value = resolveSound(choice, settings.customSounds)
     report(`preview sound=${value}`)
     showToast({
-      appId: String(settings.appId),
+      appId: toastAppId(settings.appId),
       tag: 'dsh-session-toast-preview',
       group: 'dsh-session-toast',
       sound: value,
@@ -1590,7 +1610,7 @@ export function apply(ctx, config) {
     const staySeconds = toastSeconds()
     const hasActions = Array.isArray(extra?.actions) && extra.actions.length > 0
     const payload = {
-      appId: String(settings.appId),
+      appId: toastAppId(settings.appId),
       tag: sessionTag(sessionId),
       group: 'dsh-session-toast',
       sound: muted ? 'silent' : resolveSound(sound, settings.customSounds),
@@ -1610,7 +1630,7 @@ export function apply(ctx, config) {
       payload.windowPid = process.pid
     }
     if (settings.clickToOpen !== false && sessionId) {
-      payload.activationType = 'protocol'
+      payload.activationType = 'background'
       payload.launch = `${PROTOCOL}:?session=${encodeURIComponent(sessionId)}`
     }
     report(`notify kind=${kind} session=${sessionId || '-'} sound=${payload.sound} volume=${volume} quiet=${quiet} duration=${payload.duration} seconds=${payload.showSeconds} flash=${payload.flash ? 'yes' : 'no'} click=${payload.launch ? 'yes' : 'no'} actions=${payload.actions ? payload.actions.length : 0} lines=${JSON.stringify(texts)}`)
@@ -1778,6 +1798,125 @@ function installJumpTarget(log) {
       log(`${new Date().toISOString()} reg add error ${describeError(error)}`)
     }
   }
+}
+
+/**
+ * Toast AppUserModelID: keep the dedicated identity unless the user configured
+ * another well-formed one. The shell's own com.deepseek.dsh is deliberately
+ * remapped because its CustomActivator swallows our toast clicks on Windows 10.
+ */
+function toastAppId(configured) {
+  const value = String(configured || '').trim()
+  if (!value || value === LEGACY_TOAST_APP_ID) return OWN_TOAST_APP_ID
+  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value) ? value : OWN_TOAST_APP_ID
+}
+
+/** Process-local handle of the warmed COM server, owned by this plugin host. */
+let toastActivatorChild = null
+let toastActivatorEnabled = false
+
+function runRegAdd(args) {
+  return new Promise((resolve) => {
+    try {
+      execFile(REG, ['add', ...args], { windowsHide: true }, (error) => {
+        resolve(error ? describeError(error) : '')
+      })
+    } catch (error) {
+      resolve(describeError(error))
+    }
+  })
+}
+
+/** Start one hidden COM local server so the first click has no cold start. */
+function startToastActivator(log) {
+  if (!toastActivatorEnabled || (toastActivatorChild && toastActivatorChild.exitCode === null)) return
+  if (!existsSync(POWERSHELL) || !existsSync(TOAST_ACTIVATOR_SCRIPT)) {
+    log(`${new Date().toISOString()} toast activator helper missing`)
+    return
+  }
+  const headless = existsSync(CONHOST)
+  const args = [
+    '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+    '-File', TOAST_ACTIVATOR_SCRIPT,
+    '-PendingFile', PENDING_FILE,
+    '-WatchPid', String(process.pid),
+    '-FocusPid', String(process.ppid),
+  ]
+  try {
+    const child = spawn(headless ? CONHOST : POWERSHELL, headless ? ['--headless', POWERSHELL, ...args] : args, {
+      windowsHide: true,
+      stdio: 'ignore',
+    })
+    toastActivatorChild = child
+    child.on('error', (error) => {
+      if (toastActivatorChild === child) toastActivatorChild = null
+      log(`${new Date().toISOString()} toast activator spawn error ${describeError(error)}`)
+    })
+    child.on('exit', (code) => {
+      if (toastActivatorChild === child) toastActivatorChild = null
+      if (code && code !== 0) log(`${new Date().toISOString()} toast activator exited code=${code}`)
+    })
+    child.unref?.()
+  } catch (error) {
+    log(`${new Date().toISOString()} toast activator spawn failed ${describeError(error)}`)
+  }
+}
+
+function stopToastActivator() {
+  toastActivatorEnabled = false
+  const child = toastActivatorChild
+  toastActivatorChild = null
+  if (!child || typeof child.pid !== 'number') return
+  try {
+    spawnSync(TASKKILL, ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+  } catch {
+    // Already gone.
+  }
+}
+
+/**
+ * Register the AUMID identity, its icon and the COM local server under HKCU,
+ * then warm the server. Windows 10 19045 does not dispatch an unpackaged
+ * toast's protocol activation; the CustomActivator callback is what carries
+ * every body/button click back to us. Registration is refreshed in toast.ps1
+ * too, so old hosts and updated helper files stay compatible.
+ */
+async function installToastActivator(log, appId) {
+  toastActivatorEnabled = true
+  if (!existsSync(TOAST_ACTIVATOR_SCRIPT) || !existsSync(POWERSHELL)) {
+    log(`${new Date().toISOString()} toast activator unavailable script=${existsSync(TOAST_ACTIVATOR_SCRIPT)} powershell=${existsSync(POWERSHELL)}`)
+    return
+  }
+  // The harness points the hand-off file at its scratch directory; never let
+  // that test-only path replace the user's real click registration.
+  if (process.env.DSH_SESSION_TOAST_TMP) {
+    toastActivatorEnabled = false
+    log(`${new Date().toISOString()} toast activation registration skipped under DSH_SESSION_TOAST_TMP`)
+    return
+  }
+  const headless = existsSync(CONHOST)
+  const server = headless
+    ? `"${CONHOST}" --headless "${POWERSHELL}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${TOAST_ACTIVATOR_SCRIPT}" -PendingFile "${PENDING_FILE}"`
+    : `"${POWERSHELL}" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "${TOAST_ACTIVATOR_SCRIPT}" -PendingFile "${PENDING_FILE}"`
+  const appKey = `HKCU\\Software\\Classes\\AppUserModelId\\${appId}`
+  const clsidKey = `HKCU\\Software\\Classes\\CLSID\\${TOAST_ACTIVATOR_CLSID}`
+  const steps = [
+    [appKey, '/v', 'DisplayName', '/d', TOAST_DISPLAY_NAME, '/f'],
+    [appKey, '/v', 'CustomActivator', '/d', TOAST_ACTIVATOR_CLSID, '/f'],
+    [clsidKey + '\\LocalServer32', '/ve', '/d', server, '/f'],
+  ]
+  if (existsSync(TOAST_ICON)) steps.splice(2, 0, [appKey, '/v', 'IconUri', '/d', TOAST_ICON, '/f'])
+  let failed = ''
+  for (const args of steps) {
+    const failure = await runRegAdd(args)
+    if (failure) {
+      failed = `${args[0]} ${failure}`
+      log(`${new Date().toISOString()} toast activator registration failed ${failed.slice(0, 240)}`)
+      break
+    }
+  }
+  if (!failed) log(`${new Date().toISOString()} toast activation registered appId=${appId}`)
+  if (toastActivatorEnabled) startToastActivator(log)
 }
 
 /** Read the persisted panel switches; a missing or broken file is simply empty. */
