@@ -49,11 +49,11 @@
       "versions": [
         {
           "version": "1.1.13",
-          "publishTimestamp": 1797676626,
+          "publishTimestamp": 1797677640,
           "source": {
             "type": "git",
             "url": "https://github.com/Jae1010/dsh-session-toast-notification.git",
-            "commit": "6611ab7e73a5ebe69db9480356067ce8636066f4"
+            "commit": "a21fe2b19ee67103a27cec00dc1a988771f5f7c8"
           },
           "engines": {
             "dsh": ">=0.3.0-rc.2"
