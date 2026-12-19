@@ -53,7 +53,7 @@
           "source": {
             "type": "git",
             "url": "https://github.com/Jae1010/dsh-session-toast-notification.git",
-            "commit": "ba5cd01abbc69f82e272766ea951909598715827"
+            "commit": "6611ab7e73a5ebe69db9480356067ce8636066f4"
           },
           "engines": {
             "dsh": ">=0.3.0-rc.2"
