@@ -1788,7 +1788,7 @@ window.__ModuleLoader__.load({
     var ZH = {
       nav: '消息提醒',
       sectionTitle: '会话事件消息提醒',
-      sectionHint: '这里只有开关和提示音；完整说明、通知样例和实现细节在「插件 → 会话事件弹窗提醒」的页面里。',
+      sectionHint: '这里只有开关和提示音；完整说明、通知样例和实现细节在「插件 → 会话事件消息提醒」的页面里。',
       notify: '通知',
       sound: '提示音',
       turn: '会话完成时弹窗',

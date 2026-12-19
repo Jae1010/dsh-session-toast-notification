@@ -2,7 +2,7 @@
   "format": 1,
   "title": {
     "en": "Session Toast (from GitHub)",
-    "zh": "会话事件弹窗提醒（GitHub 直装）"
+    "zh": "会话事件消息提醒（GitHub 直装）"
   },
   "description": {
     "en": "Install the plugin straight from its GitHub repository, without the npm package.",
@@ -25,7 +25,7 @@
       "name": "dsh-session-toast-notification",
       "title": {
         "en": "Session Toast Notification",
-        "zh": "会话事件弹窗提醒"
+        "zh": "会话事件消息提醒"
       },
       "description": {
         "en": "Desktop notification when a turn finishes, the agent asks a question or a tool call needs approval (Windows toasts; on macOS through the app window, beta and possibly misbehaving). Names the session, outcome, duration and folder; answers can be given right in the notice; per-event sounds, volume, quiet hours, taskbar blink and click-to-open are all switchable on the plugin page.",
@@ -48,8 +48,8 @@
       },
       "versions": [
         {
-          "version": "1.1.12",
-          "publishTimestamp": 1797607319,
+          "version": "1.1.13",
+          "publishTimestamp": 1797676626,
           "source": {
             "type": "git",
             "url": "https://github.com/Jae1010/dsh-session-toast-notification.git",

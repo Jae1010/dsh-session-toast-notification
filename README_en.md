@@ -1,4 +1,4 @@
-# Session event popup
+# Session event reminders
 
 [简体中文](README.md) · [English](README_en.md)
 
@@ -132,10 +132,10 @@ bash · Delete the build artifacts directory
 
 Two entry points; they edit the same settings:
 
-- **Plugin page** (this page): Settings → Plugins → find "Session event popup". The complete switches and explanations are right below the description.
+- **Plugin page** (this page): Settings → Plugins → find "Session event reminders". The complete switches and explanations are right below the description.
 - **Settings page**: Settings → "Message reminders" (bell icon) in the left navigation — switches and sounds only, handy for day-to-day adjustments; go back to the plugin page for the explanations.
 
-Open Settings → Plugins → find "Session event popup"; the switches are right there on the page (below the description), no need to edit config files:
+Open Settings → Plugins → find "Session event reminders"; the switches are right there on the page (below the description), no need to edit config files:
 
 | Switch | Effect |
 | --- | --- |
