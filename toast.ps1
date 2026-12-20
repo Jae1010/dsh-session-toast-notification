@@ -32,7 +32,7 @@ $SYSTEM_SOUND_FILES = @{
 $LEGACY_TOAST_APP_ID = 'com.deepseek.dsh'
 $OWN_TOAST_APP_ID = 'com.deepseek.dsh.session-toast'
 $TOAST_ACTIVATOR_CLSID = '{88A7E2D8-54F6-4BF5-89A0-B19CD6D51157}'
-$TOAST_DISPLAY_NAME = 'DeepSeek Harness Notifications'
+$TOAST_DISPLAY_NAME = 'DeepSeek Harness'
 
 function Resolve-ToastAppId([string] $Requested) {
   if ([string]::IsNullOrWhiteSpace($Requested) -or $Requested -eq $LEGACY_TOAST_APP_ID) { return $OWN_TOAST_APP_ID }
@@ -103,9 +103,77 @@ Add-Type -Namespace DshSnd -Name Mci -MemberDefinition @'
 public static extern int mciSendStringW(string command, System.Text.StringBuilder ret, int retLen, System.IntPtr hwnd);
 '@
 
-# MCI plays both wav and mp3, and `play ... wait` keeps this helper alive exactly
-# as long as the sound lasts, so a short notification never gets cut off.
-function Play-SoundFile([string] $File, [int] $Volume = 100) {
+# Windows reads the session's message duration when it builds a banner. The XML
+# `duration="long"` span is fixed at 25 s and ignores this setting, so plain
+# notices leave the attribute out and lend the setting for about one second.
+Add-Type -Namespace DshWin -Name Spi -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SystemParametersInfoW", SetLastError = true)]
+public static extern bool GetMessageDuration(uint action, uint param, ref uint value, uint flags);
+[System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SystemParametersInfoW", SetLastError = true)]
+public static extern bool SetMessageDuration(uint action, uint param, System.IntPtr value, uint flags);
+'@
+
+$SPI_GETMESSAGEDURATION = 0x2016
+$SPI_SETMESSAGEDURATION = 0x2017
+$TOAST_MIN_SECONDS = 5
+$TOAST_BUILD_MS = 1000
+
+function Get-MessageDuration {
+  $value = [uint32]0
+  if ([DshWin.Spi]::GetMessageDuration([uint32]$SPI_GETMESSAGEDURATION, [uint32]0, [ref]$value, [uint32]0)) {
+    return [int]$value
+  }
+  return -1
+}
+
+function Set-MessageDuration([int] $Seconds) {
+  return [DshWin.Spi]::SetMessageDuration([uint32]$SPI_SETMESSAGEDURATION, [uint32]0, [IntPtr]$Seconds, [uint32]0)
+}
+
+# Concurrent toasts from the plugin must not overwrite each other's borrowed
+# system duration; every writer goes through this named mutex and restores only
+# the value it planted.
+function Start-DurationWindow([int] $Seconds) {
+  $requested = [Math]::Max($TOAST_MIN_SECONDS, $Seconds)
+  $mutex = New-Object System.Threading.Mutex($false, 'Local\DSH_SessionToast_MessageDuration')
+  $held = $false
+  try { $held = $mutex.WaitOne(5000) }
+  catch [System.Threading.AbandonedMutexException] { $held = $true }
+  if (-not $held) {
+    try { $mutex.Dispose() } catch { }
+    return $null
+  }
+  $old = Get-MessageDuration
+  if (($old -lt 0) -or (-not (Set-MessageDuration $requested))) {
+    try { $mutex.ReleaseMutex() } catch { }
+    try { $mutex.Dispose() } catch { }
+    return $null
+  }
+  return New-Object PSObject -Property @{ Mutex = $mutex; Held = $true; Old = $old; Applied = $requested }
+}
+
+function Stop-DurationWindow($Window) {
+  if ($null -eq $Window) { return }
+  try {
+    if ((Get-MessageDuration) -eq [int]$Window.Applied) {
+      [void][DshWin.Spi]::SetMessageDuration([uint32]$SPI_SETMESSAGEDURATION, [uint32]0, [IntPtr]([int]$Window.Old), [uint32]0)
+    }
+  }
+  catch { }
+  finally {
+    if ($Window.Mutex) {
+      if ($Window.Held) { try { $Window.Mutex.ReleaseMutex() } catch { } }
+      try { $Window.Mutex.Dispose() } catch { }
+    }
+    $Window.Mutex = $null
+    $Window.Held = $false
+  }
+}
+
+# MCI plays both wav and mp3. Playback starts without `wait` so the caller can
+# restore the borrowed system duration after one second while sound continues;
+# Stop-SoundFile closes the device once the clip's remaining time has passed.
+function Start-SoundFile([string] $File, [int] $Volume = 100) {
   $alias = 'dshsnd' + [guid]::NewGuid().ToString('N').Substring(0, 6)
   $opened = $false
   foreach ($type in @('mpegvideo', 'waveaudio', '')) {
@@ -119,7 +187,7 @@ function Play-SoundFile([string] $File, [int] $Volume = 100) {
       break
     }
   }
-  if (-not $opened) { return }
+  if (-not $opened) { return $null }
 
   # MCI volume is 0..1000, Windows shows it as a percentage.
   if ($Volume -lt 100) {
@@ -141,12 +209,20 @@ function Play-SoundFile([string] $File, [int] $Volume = 100) {
     $duration = 6000
   }
 
-  try {
-    [DshSnd.Mci]::mciSendStringW(('play ' + $alias + ' from 0 to ' + $duration + ' wait'), $null, 0, [IntPtr]::Zero) | Out-Null
-  }
-  finally {
+  $clock = [System.Diagnostics.Stopwatch]::StartNew()
+  $sent = [DshSnd.Mci]::mciSendStringW(('play ' + $alias + ' from 0 to ' + $duration), $null, 0, [IntPtr]::Zero)
+  if ($sent -ne 0) {
     [DshSnd.Mci]::mciSendStringW(('close ' + $alias), $null, 0, [IntPtr]::Zero) | Out-Null
+    return $null
   }
+  return New-Object PSObject -Property @{ Alias = $alias; Duration = $duration; Clock = $clock }
+}
+
+function Stop-SoundFile($Sound) {
+  if ($null -eq $Sound) { return }
+  $alias = [string]$Sound.Alias
+  if ($alias) { [DshSnd.Mci]::mciSendStringW(('close ' + $alias), $null, 0, [IntPtr]::Zero) | Out-Null }
+  $Sound.Alias = ''
 }
 
 # Flash the window that belongs to the given process. FLASHW_ALL keeps the
@@ -196,11 +272,22 @@ try {
 
   $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
   $toast = $xml.CreateElement('toast')
-  # Windows only honours two spans: "short" (about 5 s) and "long" (about 25 s).
-  # Anything else is ignored and the banner falls back to short.
-  $duration = [string]$data.duration
-  if ($duration -eq 'long') { $toast.SetAttribute('duration', 'long') }
-  else { $toast.SetAttribute('duration', 'short') }
+  # `@($data.actions)` on an absent field yields one $null element, so count
+  # only real entries.
+  $actions = @($data.actions) | Where-Object { $_ -ne $null }
+  # A plain notice asks for its own banner stay: omit the XML duration so
+  # Windows reads the session message duration we lend around Show(). A notice
+  # with buttons keeps the fixed long span so it is not pulled before clicked.
+  $stay = 0
+  if ($actions.Count -eq 0) {
+    try { $stay = [int]$data.showSeconds } catch { $stay = 0 }
+  }
+  $useSystemDuration = $stay -gt 0
+  if (-not $useSystemDuration) {
+    $duration = [string]$data.duration
+    if ($duration -eq 'long') { $toast.SetAttribute('duration', 'long') }
+    else { $toast.SetAttribute('duration', 'short') }
+  }
 
   # Clicking the body reaches our CustomActivator with `launch` as the invoked
   # arguments. The old protocol mode is remapped for toasts queued by a host
@@ -268,10 +355,6 @@ try {
     $audio.SetAttribute('src', $sound)
   }
   $toast.AppendChild($audio) | Out-Null
-# `@($data.actions)` on an absent field yields one $null element, so Count would
-# be 1 even with no buttons; both the <actions> node and the "leave the notice
-# alone" rule have to see real entries only.
-$actions = @($data.actions) | Where-Object { $_ -ne $null }
   if ($actions.Count -gt 0) {
     $actionsNode = $xml.CreateElement('actions')
     $toast.AppendChild($actionsNode) | Out-Null
@@ -301,35 +384,45 @@ $actions = @($data.actions) | Where-Object { $_ -ne $null }
   if ([string]::IsNullOrWhiteSpace($env:DSH_SESSION_TOAST_TMP)) { Register-ToastActivator $appId }
 
   $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId)
-  $started = Get-Date
-  $notifier.Show($notification)
+  $durationWindow = $null
+  $soundHandle = $null
+  try {
+    if ($useSystemDuration) { $durationWindow = Start-DurationWindow $stay }
+    $notifier.Show($notification)
+    $bannerClock = [System.Diagnostics.Stopwatch]::StartNew()
 
-  # Blink the taskbar button next to the notification; the sound follows so the
-  # blink starts without waiting for a long audio clip to finish.
-  $ownerPid = 0
-  if ($data.flash -eq $true -and [int]::TryParse([string]$data.windowPid, [ref] $ownerPid) -and $ownerPid -gt 0) {
-    Invoke-Flash $ownerPid
-  }
+    # Blink the taskbar button next to the notification; the sound follows so
+    # the blink starts without waiting for a long audio clip to finish.
+    $ownerPid = 0
+    if ($data.flash -eq $true -and [int]::TryParse([string]$data.windowPid, [ref] $ownerPid) -and $ownerPid -gt 0) {
+      Invoke-Flash $ownerPid
+    }
 
-  if ($soundFile -and (Test-Path -LiteralPath $soundFile)) {
-    Play-SoundFile $soundFile $volume
-  }
+    if ($soundFile -and (Test-Path -LiteralPath $soundFile)) {
+      $soundHandle = Start-SoundFile $soundFile $volume
+    }
 
-  # Windows itself only knows the two spans above, so an exact stay is made by
-  # withdrawing the notice at the requested second. A notice with buttons is
-  # left alone: pulling it would take the buttons away before they are pressed.
-  $stay = 0
-  if ($notifier -and -not [string]::IsNullOrWhiteSpace($tag) -and $actions.Count -eq 0) {
-    try { $stay = [int]$data.showSeconds } catch { $stay = 0 }
-  }
-  if ($stay -gt 0) {
-    $waited = ((Get-Date) - $started).TotalSeconds
-    if ($waited -lt $stay) { Start-Sleep -Seconds ([Math]::Ceiling($stay - $waited)) }
-    $history = [Windows.UI.Notifications.ToastNotificationManager]::History
-    $history.Remove($tag, $group, $appId)
-    Write-Output ('hidden after ' + $stay + 's')
-  }
+    # Windows reads the message duration when it paints the banner, so keep
+    # the borrowed value in place for a moment after Show() before restoring.
+    # The notice itself stays in notification center until Windows expires it.
+    if ($durationWindow) {
+      $left = $TOAST_BUILD_MS - [int]$bannerClock.ElapsedMilliseconds
+      if ($left -gt 0) { Start-Sleep -Milliseconds $left }
+      Stop-DurationWindow $durationWindow
+      $durationWindow = $null
+    }
 
+    if ($soundHandle) {
+      $left = [int]$soundHandle.Duration - [int]$soundHandle.Clock.ElapsedMilliseconds
+      if ($left -gt 0) { Start-Sleep -Milliseconds $left }
+      Stop-SoundFile $soundHandle
+      $soundHandle = $null
+    }
+  }
+  finally {
+    Stop-DurationWindow $durationWindow
+    if ($soundHandle) { Stop-SoundFile $soundHandle }
+  }
   Write-Output 'ok'
   exit 0
 }

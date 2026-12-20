@@ -39,7 +39,7 @@ const LAUNCH_SCRIPT = join(HERE, 'launch.vbs')
 const LEGACY_TOAST_APP_ID = 'com.deepseek.dsh'
 const OWN_TOAST_APP_ID = 'com.deepseek.dsh.session-toast'
 const TOAST_ACTIVATOR_CLSID = '{88A7E2D8-54F6-4BF5-89A0-B19CD6D51157}'
-const TOAST_DISPLAY_NAME = 'DeepSeek Harness Notifications'
+const TOAST_DISPLAY_NAME = 'DeepSeek Harness'
 /**
  * The version this process actually loaded. It is echoed by the settings route
  * so a running install can be told apart from the checkout on disk.
@@ -374,11 +374,11 @@ export function apply(ctx, config) {
   /** Panel keys that hold a mute window, empty when the window is off. */
   const QUIET_KEYS = new Set(['quietComplete', 'quietQuestion', 'quietApproval'])
   const QUIET_PATTERN = /^([01]?\d|2[0-3]):[0-5]\d-([01]?\d|2[0-3]):[0-5]\d$/
-  /** Windows only keeps a banner up for these two spans; any other stay is made
-   * exact by withdrawing the notice ourselves at the chosen second. */
+  /** Windows banners run from the session message duration (at least 5 s) for
+   * plain notices; buttons keep a fixed long span so they can be clicked. */
   const TOAST_SHORT_SECONDS = 5
   const TOAST_LONG_SECONDS = 25
-  const TOAST_SECONDS_MIN = 1
+  const TOAST_SECONDS_MIN = TOAST_SHORT_SECONDS
   const TOAST_SECONDS_MAX = TOAST_LONG_SECONDS
   const store = pickStore(readStore())
   mergeStore(store)
@@ -1616,10 +1616,10 @@ export function apply(ctx, config) {
       sound: muted ? 'silent' : resolveSound(sound, settings.customSounds),
       volume,
       lines: texts,
-      // Windows picks one of two spans, so ask for the one that covers the
-      // requested stay and withdraw the notice ourselves afterwards. Asking for
-      // "short" on a seven-second stay would let Windows drop it at five.
-      duration: hasActions || staySeconds > TOAST_SHORT_SECONDS ? 'long' : 'short',
+      // A plain notice lets toast.ps1 lend Windows' session banner duration
+      // (5-25 s) so the banner closes on time while the notification-center
+      // entry stays; buttons keep the fixed long span so they can be clicked.
+      duration: hasActions ? 'long' : 'system',
       showSeconds: staySeconds,
     }
     if (extra && Array.isArray(extra.actions) && extra.actions.length > 0) payload.actions = extra.actions

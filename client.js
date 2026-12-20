@@ -51,7 +51,7 @@ window.__ModuleLoader__.load({
     // How long a popup stays: any whole second the user types. Windows itself
     // only knows two spans, so the host withdraws the notice at that moment.
     var TOAST_SECONDS_DEFAULT = 5
-    var TOAST_SECONDS_MIN = 1
+    var TOAST_SECONDS_MIN = 5
     var TOAST_SECONDS_MAX = 25
 
     var React = null
@@ -1482,11 +1482,12 @@ window.__ModuleLoader__.load({
       )
     }
 
-    // Any whole second, typed by hand. Windows only knows two spans, so the
-    // host makes the exact stay by withdrawing the notice at that moment.
+    // Any whole second from 5 to 25, typed by hand. Windows reads the session
+    // message duration for plain notices; the host lends it around Show().
     function durationPicker(value, onChange) {
       var current = Number(value)
       if (!isFinite(current) || current <= 0) current = TOAST_SECONDS_DEFAULT
+      current = Math.max(TOAST_SECONDS_MIN, Math.min(TOAST_SECONDS_MAX, Math.round(current)))
       return h('div', { style: styleCluster },
         h('input', {
           type: 'number',
@@ -1801,7 +1802,7 @@ window.__ModuleLoader__.load({
       flashHint: '弹窗同时闪烁任务栏，直到窗口回到前台（仅 Windows）',
       flashHintMac: '仅 Windows 支持：macOS 不允许一个应用去闪烁别的应用的窗口，这个开关在 macOS 上不生效',
       duration: '弹窗停留时间',
-      durationHint: `默认 ${TOAST_SECONDS_DEFAULT} 秒，可填 1–${TOAST_SECONDS_MAX} 之间的任意秒数；带按钮的通知会停到 25 秒，方便点`,
+      durationHint: `默认 ${TOAST_SECONDS_DEFAULT} 秒，可填 5–${TOAST_SECONDS_MAX} 之间的任意秒数；只影响右下角弹窗，通知中心里的记录会保留；带按钮的通知会停到 25 秒，方便点`,
       durationUnit: '秒',
       click: '点击通知返回该会话',
       clickHint: '关闭后通知只是提示，不再跳转',
@@ -1882,7 +1883,7 @@ window.__ModuleLoader__.load({
       flashHint: 'Flash the taskbar button too, until the window comes forward (Windows only)',
       flashHintMac: 'Windows only: macOS does not let one app flash another app\'s window, so this switch does nothing on macOS',
       duration: 'How long a popup stays',
-      durationHint: `Five seconds by default; type any whole number of seconds from 1 to ${TOAST_SECONDS_MAX}. A popup with buttons stays for 25 seconds so it can be clicked`,
+      durationHint: `Five seconds by default; type any whole number of seconds from 5 to ${TOAST_SECONDS_MAX}. Only the corner popup is timed; the notification-center entry stays. A popup with buttons stays for 25 seconds so it can be clicked`,
       durationUnit: 's',
       click: 'Click a notification to open that session',
       clickHint: 'Off leaves the notification informational only',
