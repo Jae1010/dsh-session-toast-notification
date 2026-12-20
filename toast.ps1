@@ -8,8 +8,8 @@
   the WinRT notification types it needs are unavailable in PowerShell 7.
 
   Payload fields: appId, tag, group, sound, volume, lines[], actions[], activationType, launch,
-  flash, windowPid.
-  Exit codes: 0 shown, 1 failed (the reason goes to stderr).
+  flash, windowPid; remove=true deletes tag/group from notification history instead of showing.
+  Exit codes: 0 shown or removed, 1 failed (the reason goes to stderr).
 #>
 param(
   [Parameter(Mandatory = $true)][string] $Payload
@@ -269,6 +269,17 @@ try {
 
   [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
   [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+
+  if ($data.remove -eq $true) {
+    $removeTag = [string]$data.tag
+    if ([string]::IsNullOrWhiteSpace($removeTag)) { throw 'remove payload contains no tag' }
+    $removeGroup = [string]$data.group
+    if ([string]::IsNullOrWhiteSpace($removeGroup)) { $removeGroup = 'dsh-session-toast' }
+    $removeAppId = Resolve-ToastAppId ([string]$data.appId)
+    [Windows.UI.Notifications.ToastNotificationManager]::History.Remove($removeTag, $removeGroup, $removeAppId)
+    Write-Output 'removed'
+    exit 0
+  }
 
   $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
   $toast = $xml.CreateElement('toast')

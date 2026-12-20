@@ -392,6 +392,14 @@ export function apply(ctx, config) {
   let traySeq = 0
   let trayHelper = null
   let trayHelperBrokenAt = 0
+  // Sessions whose Windows notification was shown by this host and may still
+  // have an entry in Action Center. The banner closes after `toastSeconds`,
+  // but Windows keeps the center entry for days; entering the conversation
+  // removes that entry. `toastCenterRemovedAt` debounces the two paths that
+  // notice the same visit (presence and the jump ack).
+  const toastCenterSessions = new Map()
+  const toastCenterRemovedAt = new Map()
+  const TOAST_CENTER_REMOVE_DEDUPE_MS = 1500
 
   // macOS has no equivalent of a WinRT toast a plain process may post, so the
   // notification travels to the page first: there it is a real notification
@@ -405,7 +413,10 @@ export function apply(ctx, config) {
     presence.sessionId = id
     presence.focused = body?.focused === true
     presence.at = Date.now()
-    if (presence.focused && id) clearTraySession(id)
+    if (presence.focused && id) {
+      clearTraySession(id)
+      clearToastCenter(id, 'focused', true)
+    }
     report(`presence session=${id || 'none'} focused=${presence.focused}`)
   }
 
@@ -839,6 +850,45 @@ export function apply(ctx, config) {
     }
   }
 
+  function rememberToastCenter(sessionId) {
+    const id = String(sessionId || '')
+    if (!id) return
+    toastCenterSessions.delete(id)
+    toastCenterSessions.set(id, Date.now())
+    if (toastCenterSessions.size > STATE_LIMIT) {
+      const oldest = toastCenterSessions.keys().next()
+      if (!oldest.done) toastCenterSessions.delete(oldest.value)
+    }
+    // A fresh notification for the same session must be removable right away,
+    // even if the previous one was cleared moments ago.
+    toastCenterRemovedAt.delete(id)
+  }
+
+  function clearToastCenter(sessionId, source, onlyIfShown = false) {
+    if (isMac) return false
+    const id = String(sessionId || '')
+    if (!id) return false
+    if (onlyIfShown && !toastCenterSessions.has(id)) return false
+    toastCenterSessions.delete(id)
+    const now = Date.now()
+    if (now - (toastCenterRemovedAt.get(id) || 0) < TOAST_CENTER_REMOVE_DEDUPE_MS) return false
+    toastCenterRemovedAt.delete(id)
+    toastCenterRemovedAt.set(id, now)
+    if (toastCenterRemovedAt.size > STATE_LIMIT) {
+      const oldest = toastCenterRemovedAt.keys().next()
+      if (!oldest.done) toastCenterRemovedAt.delete(oldest.value)
+    }
+    const label = `toast history remove session=${id} source=${source}`
+    report(`request ${label}`)
+    showToast({
+      appId: toastAppId(settings.appId),
+      tag: sessionTag(id),
+      group: 'dsh-session-toast',
+      remove: true,
+    }, report, { ok: `${label}: removed`, failed: `${label}: failed` })
+    return true
+  }
+
   /** A click that really landed consumes its notification (jump, answer, approval). */
   function resolveTrayFromAck(acked) {
     if (!acked || acked.ok !== true) return
@@ -857,7 +907,10 @@ export function apply(ctx, config) {
       return
     }
     const sessionId = String(acked.sessionId || '')
-    if (sessionId) clearTraySession(sessionId)
+    if (sessionId) {
+      clearTraySession(sessionId)
+      clearToastCenter(sessionId, 'ack')
+    }
   }
 
   /** Remember a notification for the tray hover card until it is handled or viewed. */
@@ -1634,6 +1687,7 @@ export function apply(ctx, config) {
       payload.launch = `${PROTOCOL}:?session=${encodeURIComponent(sessionId)}`
     }
     report(`notify kind=${kind} session=${sessionId || '-'} sound=${payload.sound} volume=${volume} quiet=${quiet} duration=${payload.duration} seconds=${payload.showSeconds} flash=${payload.flash ? 'yes' : 'no'} click=${payload.launch ? 'yes' : 'no'} actions=${payload.actions ? payload.actions.length : 0} lines=${JSON.stringify(texts)}`)
+    rememberToastCenter(id)
     showToast(payload, report)
   }
 }
@@ -2605,7 +2659,7 @@ function formatDuration(ms, language) {
   return restMinutes === 0 ? hourText : `${hourText} ${minutes(restMinutes)}`
 }
 
-function showToast(payload, report) {
+function showToast(payload, report, messages = {}) {
   if (!existsSync(TOAST_SCRIPT)) {
     report(`toast script missing at ${TOAST_SCRIPT}`)
     return
@@ -2638,6 +2692,8 @@ function showToast(payload, report) {
   }
 
   let stderr = ''
+  const okMessage = typeof messages.ok === 'string' ? messages.ok : 'toast shown'
+  const failMessage = typeof messages.failed === 'string' ? messages.failed : 'toast failed'
   child.stderr?.on('data', (chunk) => {
     stderr += chunk.toString('utf8')
   })
@@ -2645,10 +2701,10 @@ function showToast(payload, report) {
   child.on('error', (error) => report(`toast process error ${describeError(error)}`))
   child.on('close', (code) => {
     if (code === 0) {
-      report('toast shown')
+      report(okMessage)
       return
     }
-    report(`toast failed exit=${code} ${stderr.trim().slice(0, 400)}`)
+    report(`${failMessage} exit=${code} ${stderr.trim().slice(0, 400)}`)
   })
 }
 

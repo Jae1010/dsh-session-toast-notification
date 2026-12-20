@@ -10,7 +10,7 @@
 
 When a turn finishes, or pauses mid-way to wait for your answer, a notification appears in the system notification center telling you "which session is waiting for you". Windows uses the Windows notification center; macOS uses the system Notification API from inside the page (**macOS is currently beta, and things may not work correctly**).
 
-When several sessions run in parallel (several tasks at once), the notification carries the session title, working directory, elapsed time and a content summary, so you can tell at a glance which one it is. Clicking it jumps straight back to that session. On Windows, hovering the DSH system-tray icon also shows notifications that are still unhandled (newest at the top) — even after the popup itself has gone away; while unhandled reminders remain, the tray icon itself blinks about once a second (alternating shown and hidden in place), and returns to its steady icon once everything is handled.
+When several sessions run in parallel (several tasks at once), the notification carries the session title, working directory, elapsed time and a content summary, so you can tell at a glance which one it is. Clicking it jumps straight back to that session; clicking the notification or switching into a session that had been notified also clears that session's entry from the Windows notification center. On Windows, hovering the DSH system-tray icon also shows notifications that are still unhandled (newest at the top) — even after the popup itself has gone away; while unhandled reminders remain, the tray icon itself blinks about once a second (alternating shown and hidden in place), and returns to its steady icon once everything is handled.
 
 ## Screenshots
 
@@ -127,6 +127,7 @@ bash · Delete the build artifacts directory
 - While popping, the taskbar icon flashes too (`flashTaskbar`, on by default): `FlashWindowEx` keeps the taskbar button flashing until you switch to the window; it does not flash if the window is already in the foreground, and a failure to flash does not affect the notification.
 - The notification banners belong to DeepSeek Harness: they are subject to system Do Not Disturb (Windows Focus Assist / macOS Focus) and the per-app notification settings; the plugin does not retry when banners are muted by the system. Sounds are played directly from files by the plugin rather than through the system notification audio, so they still play while the system suppresses banners.
 - Later notifications for the same session share one Tag (the first 64 characters of the session id), so they do not pile up without bound.
+- A session's notification-center entry is cleared when you click its notification or switch into that session; the banner stay time still follows `toastSeconds` on its own.
 
 ## Settings on the plugin page
 
@@ -225,7 +226,7 @@ The items in the config file (`cordis.patch.yml`) are still honored, especially 
 | `volumeComplete` / `volumeQuestion` / `volumeApproval` | `100` | Volume 0–100 for each of the three kinds (also sliders on the plugin page) |
 | `quietComplete` / `quietQuestion` / `quietApproval` | `''` | Quiet window for each kind, `"22:00-08:00"`; an empty string means off; turning the switch on in the plugin page writes `"22:00-08:00"` directly (then tune it with the two time dropdowns) |
 | `minDurationMs` | `0` | Turns shorter than this do not pop a finish notification — filters out instant small tasks |
-| `toastSeconds` | `5` | How many seconds a popup stays, an integer from 5–25 (also editable on the plugin page). When the time is up only the corner banner is dismissed; the notification-center entry stays (Windows keeps it for up to about 3 days); notifications with buttons always use 25 seconds |
+| `toastSeconds` | `5` | How many seconds a popup stays, an integer from 5–25 (also editable on the plugin page). When the time is up only the corner banner is dismissed; the notification-center entry stays (Windows keeps it for up to about 3 days); clicking the notification or switching into that session clears its notification-center entry; notifications with buttons always use 25 seconds |
 | `sessionMutes` | `{}` | Per-session mute / no-popup state, written by the two composer bells as `{ "<sessionId>": { "sound": false, "toast": false } }`, up to 50 entries |
 | `debug` | `false` | When on, writes trigger and click-jump chains to a log |
 | `platform` | running platform | Notification backend: `win32` uses Windows notifications, `darwin` the macOS one. Usually no need to change; kept so tests can run the macOS branch on Windows |
